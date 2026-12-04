@@ -36,6 +36,7 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONPATH: ${{ github.workspace }}
       POLYKAL_GITHUB_ACTIONS: "1"
       POLYKAL_DB_PATH: "data/polykal.db"
       POLYKAL_LOG_PATH: "logs/polykal.jsonl"
