@@ -1,0 +1,119 @@
+name: PolyKal Paper Session
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session duration in minutes. Max 60."
+        required: true
+        default: "30"
+      scan_interval_seconds:
+        description: "Seconds between scans. Minimum 30."
+        required: true
+        default: "60"
+      restore_state:
+        description: "Restore latest SQLite state artifact"
+        required: true
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
+
+concurrency:
+  group: polykal-paper-session
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  paper-session:
+    name: Run paper-only arbitrage session
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      POLYKAL_GITHUB_ACTIONS: "1"
+      POLYKAL_DB_PATH: "data/polykal.db"
+      POLYKAL_LOG_PATH: "logs/polykal.jsonl"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Confirm this is a manual run
+        run: |
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "This workflow is manual-only."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare runtime folders
+        run: |
+          mkdir -p data logs reports artifacts
+
+      - name: Restore latest state artifact
+        if: ${{ inputs.restore_state == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          python scripts/github_restore_state.py
+
+      - name: Initialise and validate database
+        run: |
+          python scripts/init_db.py
+          python scripts/github_validate_state.py
+
+      - name: Run paper session
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+          SCAN_INTERVAL_SECONDS: ${{ inputs.scan_interval_seconds }}
+        run: |
+          python scripts/github_run_session.py
+
+      - name: Generate static report
+        if: always()
+        run: |
+          python scripts/github_export_report.py
+
+      - name: Checkpoint SQLite database
+        if: always()
+        run: |
+          python scripts/github_checkpoint_state.py
+
+      - name: Upload database state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polykal-state
+          path: |
+            artifacts/polykal-state.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload session report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polykal-report-${{ github.run_id }}
+          path: |
+            reports/
+            logs/
+          retention-days: 30
+          if-no-files-found: warn
