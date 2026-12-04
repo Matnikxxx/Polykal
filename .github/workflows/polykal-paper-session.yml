@@ -27,18 +27,12 @@ concurrency:
 permissions:
   contents: read
   actions: read
-  pages: write
-  id-token: write
 
 jobs:
   paper-session:
     name: Run paper-only arbitrage session
     runs-on: ubuntu-latest
     timeout-minutes: 75
-
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -93,7 +87,7 @@ jobs:
           POLYKAL_RUN_NUMBER: ${{ github.run_number }}
         run: python scripts/github_run_session.py
 
-      - name: Build dashboard
+      - name: Build offline dashboard
         if: always()
         env:
           POLYKAL_RUN_ID: ${{ github.run_id }}
@@ -114,22 +108,13 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload session logs
+      - name: Upload dashboard and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: polykal-logs-${{ github.run_id }}
-          path: logs/
+          name: polykal-report-${{ github.run_id }}
+          path: |
+            reports/
+            logs/
           retention-days: 30
           if-no-files-found: warn
-
-      - name: Upload Pages artifact
-        if: always()
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: reports
-
-      - name: Deploy dashboard to GitHub Pages
-        if: always()
-        id: deployment
-        uses: actions/deploy-pages@v4
