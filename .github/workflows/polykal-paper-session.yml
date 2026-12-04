@@ -27,12 +27,18 @@ concurrency:
 permissions:
   contents: read
   actions: read
+  pages: write
+  id-token: write
 
 jobs:
   paper-session:
     name: Run paper-only arbitrage session
     runs-on: ubuntu-latest
     timeout-minutes: 75
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -64,8 +70,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Prepare runtime folders
-        run: |
-          mkdir -p data logs reports artifacts
+        run: mkdir -p data logs reports artifacts
 
       - name: Restore latest state artifact
         if: ${{ inputs.restore_state == 'true' }}
@@ -73,8 +78,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
-        run: |
-          python scripts/github_restore_state.py
+        run: python scripts/github_restore_state.py
 
       - name: Initialise and validate database
         run: |
@@ -85,36 +89,47 @@ jobs:
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           SCAN_INTERVAL_SECONDS: ${{ inputs.scan_interval_seconds }}
-        run: |
-          python scripts/github_run_session.py
+          POLYKAL_RUN_ID: ${{ github.run_id }}
+          POLYKAL_RUN_NUMBER: ${{ github.run_number }}
+        run: python scripts/github_run_session.py
 
-      - name: Generate static report
+      - name: Build dashboard
         if: always()
-        run: |
-          python scripts/github_export_report.py
+        env:
+          POLYKAL_RUN_ID: ${{ github.run_id }}
+          POLYKAL_RUN_NUMBER: ${{ github.run_number }}
+          POLYKAL_REPO: ${{ github.repository }}
+        run: python scripts/github_export_report.py
 
       - name: Checkpoint SQLite database
         if: always()
-        run: |
-          python scripts/github_checkpoint_state.py
+        run: python scripts/github_checkpoint_state.py
 
       - name: Upload database state
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: polykal-state
-          path: |
-            artifacts/polykal-state.zip
+          path: artifacts/polykal-state.zip
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload session report
+      - name: Upload session logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: polykal-report-${{ github.run_id }}
-          path: |
-            reports/
-            logs/
+          name: polykal-logs-${{ github.run_id }}
+          path: logs/
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Upload Pages artifact
+        if: always()
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: reports
+
+      - name: Deploy dashboard to GitHub Pages
+        if: always()
+        id: deployment
+        uses: actions/deploy-pages@v4
