@@ -9,6 +9,20 @@ from pathlib import Path
 from polykal.config.settings import load_settings
 from polykal.scanner import Scanner, install_signal_handlers
 
+import logging
+
+os.makedirs("logs", exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-7s %(name)s %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("logs/session.log", encoding="utf-8"),
+    ],
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 PAPER_BANNER = "PAPER TRADING ONLY - NO REAL MONEY - NO LIVE ORDERS"
 MAX_SESSION_MINUTES = 60
 MIN_SCAN_INTERVAL_SECONDS = 30
