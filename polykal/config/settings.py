@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..core.errors import ConfigError
+
+
+class _M(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RuntimeCfg(_M):
+    scan_interval_seconds: int = 20
+    max_concurrent_book_fetches: int = 8
+    stop_file: str = "data/STOP"
+    log_level: str = "INFO"
+    log_dir: str = "logs"
+
+
+class DatabaseCfg(_M):
+    path: str = "data/polykal.db"
+
+
+class CapitalCfg(_M):
+    starting_capital: Decimal = Decimal("1000.00")
+    reporting_currency: str = "USD"
+
+
+class RiskCfg(_M):
+    max_risk_per_trade_pct: Decimal = Decimal("0.01")
+    max_concurrent_positions: int = 2
+    max_total_exposure_pct: Decimal = Decimal("0.40")
+    max_unhedged_exposure_pct: Decimal = Decimal("0.02")
+    max_daily_loss_pct: Decimal = Decimal("0.05")
+    max_drawdown_pct: Decimal = Decimal("0.15")
+    min_contracts_per_trade: int = 1
+    duplicate_cooldown_seconds: int = 900
+    max_book_age_seconds: float = 8.0
+    min_leg_liquidity_contracts: int = 5
+
+
+class ArbitrageCfg(_M):
+    min_net_edge_pct: Decimal = Decimal("0.01")
+    max_contracts_per_opportunity: int = 2000
+    depth_levels: int = 20
+    slippage_buffer_ticks: int = 1
+    settlement_payout: Decimal = Decimal("1.00")
+
+
+class KalshiFeeCfg(_M):
+    taker_rate: Decimal = Decimal("0.07")
+    maker_rate: Decimal = Decimal("0.0025")
+    per_series_taker_rate: dict[str, Decimal] = Field(default_factory=dict)
+    settlement_fee_per_contract: Decimal = Decimal("0")
+
+
+class PolymarketFeeCfg(_M):
+    taker_rate: Decimal = Decimal("0")
+    fee_basis: Literal["symmetric", "notional"] = "symmetric"
+    per_category_taker_rate: dict[str, Decimal] = Field(default_factory=dict)
+    gas_cost_per_trade: Decimal = Decimal("0")
+
+
+class FxCfg(_M):
+    usd_per_quote: dict[str, Decimal] = Field(default_factory=lambda: {"USD": Decimal("1")})
+
+
+class FeesCfg(_M):
+    kalshi: KalshiFeeCfg = KalshiFeeCfg()
+    polymarket: PolymarketFeeCfg = PolymarketFeeCfg()
+    fx: FxCfg = FxCfg()
+
+
+class MatchingCfg(_M):
+    strike_tolerance_abs: Decimal = Decimal("0")
+    max_expiry_delta_seconds: int = 60
+    review_expiry_delta_seconds: int = 300
+    allow_boundary_mismatch: bool = False
+    require_same_resolution_source: bool = True
+    source_equivalence_file: str = "config/source_equivalence.yaml"
+    manual_mappings_file: str = "config/mappings.yaml"
+    min_auto_confidence: Decimal = Decimal("0.80")
+    title_similarity_review_threshold: Decimal = Decimal("0.86")
+
+
+class ExecutionCfg(_M):
+    mode: Literal["automatic", "manual"] = "automatic"
+    legs_sequential: bool = True
+    latency_ms_mean: int = 350
+    latency_ms_jitter: int = 250
+    price_drift_ticks_std: Decimal = Decimal("0.7")
+    liquidity_decay_pct: Decimal = Decimal("0.20")
+    leg_failure_prob: Decimal = Decimal("0.03")
+    partial_fill_floor_pct: Decimal = Decimal("0.35")
+    unwind_extra_slippage_ticks: int = 1
+    max_unwind_attempts: int = 2
+    rng_seed: int | None = None
+
+
+class KalshiConnCfg(_M):
+    base_url: str = "https://api.elections.kalshi.com/trade-api/v2"
+    page_limit: int = 1000
+    max_pages: int = 40
+    requests_per_second: float = 8
+    timeout_seconds: float = 12
+    max_retries: int = 4
+
+
+class PolyConnCfg(_M):
+    gamma_url: str = "https://gamma-api.polymarket.com"
+    clob_url: str = "https://clob.polymarket.com"
+    page_limit: int = 500
+    max_pages: int = 40
+    requests_per_second: float = 8
+    timeout_seconds: float = 12
+    max_retries: int = 4
+
+
+class ConnectorsCfg(_M):
+    kalshi: KalshiConnCfg = KalshiConnCfg()
+    polymarket: PolyConnCfg = PolyConnCfg()
+
+
+class UniverseCfg(_M):
+    categories: str | list[str] = "all"
+    crypto_enabled: bool = True
+    crypto_assets: list[str] = Field(default_factory=lambda: ["BTC", "ETH"])
+    crypto_intervals: list[str] = Field(default_factory=lambda: ["5m", "15m", "1h", "1d"])
+    include_live_events: bool = True
+    include_pre_event: bool = True
+    max_time_to_expiry_hours: int = 240
+
+
+class Settings(_M):
+    mode: Literal["paper"] = "paper"
+    runtime: RuntimeCfg = RuntimeCfg()
+    database: DatabaseCfg = DatabaseCfg()
+    capital: CapitalCfg = CapitalCfg()
+    risk: RiskCfg = RiskCfg()
+    arbitrage: ArbitrageCfg = ArbitrageCfg()
+    fees: FeesCfg = FeesCfg()
+    matching: MatchingCfg = MatchingCfg()
+    execution: ExecutionCfg = ExecutionCfg()
+    connectors: ConnectorsCfg = ConnectorsCfg()
+    universe: UniverseCfg = UniverseCfg()
+
+
+_ENV_OVERRIDES = {
+    "POLYKAL_DB_PATH": ("database", "path"),
+    "POLYKAL_LOG_LEVEL": ("runtime", "log_level"),
+    "POLYKAL_SCAN_INTERVAL_SECONDS": ("runtime", "scan_interval_seconds"),
+}
+
+
+def _apply_env(raw: dict[str, Any]) -> dict[str, Any]:
+    for env_key, (section, key) in _ENV_OVERRIDES.items():
+        value = os.getenv(env_key)
+        if value:
+            raw.setdefault(section, {})[key] = value
+    return raw
+
+
+def load_settings(path: str | None = None) -> Settings:
+    cfg_path = Path(path or os.getenv("POLYKAL_CONFIG", "config/default.yaml"))
+    raw: dict[str, Any] = {}
+    if cfg_path.exists():
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(loaded, dict):
+            raise ConfigError(f"{cfg_path} must contain a YAML mapping")
+        raw = loaded
+    raw = _apply_env(raw)
+    try:
+        return Settings(**raw)
+    except Exception as exc:
+        raise ConfigError(f"Invalid configuration in {cfg_path}: {exc}") from exc

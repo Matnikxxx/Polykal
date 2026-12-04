@@ -1,0 +1,11 @@
+pairs:
+  - kalshi_contains: "CF Benchmarks"
+    polymarket_contains: "Binance"
+    assets: [BTC, ETH]
+    confidence_penalty: 0.10
+    note: "Index vs single-venue spot. Divergence risk near the strike."
+  - kalshi_contains: "Coinbase"
+    polymarket_contains: "Coinbase"
+    assets: [BTC, ETH]
+    confidence_penalty: 0.00
+    note: "Same underlying venue."

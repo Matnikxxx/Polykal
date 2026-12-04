@@ -1,0 +1,98 @@
+mode: paper
+
+runtime:
+  scan_interval_seconds: 20
+  max_concurrent_book_fetches: 8
+  stop_file: data/STOP
+  log_level: INFO
+  log_dir: logs
+
+database:
+  path: data/polykal.db
+
+capital:
+  starting_capital: "1000.00"
+  reporting_currency: USD
+
+risk:
+  max_risk_per_trade_pct: "0.01"
+  max_concurrent_positions: 2
+  max_total_exposure_pct: "0.40"
+  max_unhedged_exposure_pct: "0.02"
+  max_daily_loss_pct: "0.05"
+  max_drawdown_pct: "0.15"
+  min_contracts_per_trade: 1
+  duplicate_cooldown_seconds: 900
+  max_book_age_seconds: 8
+  min_leg_liquidity_contracts: 5
+
+arbitrage:
+  min_net_edge_pct: "0.01"
+  max_contracts_per_opportunity: 2000
+  depth_levels: 20
+  slippage_buffer_ticks: 1
+  settlement_payout: "1.00"
+
+fees:
+  kalshi:
+    taker_rate: "0.07"
+    maker_rate: "0.0025"
+    per_series_taker_rate: {}
+    settlement_fee_per_contract: "0.00"
+  polymarket:
+    taker_rate: "0.00"
+    fee_basis: symmetric
+    per_category_taker_rate: {}
+    gas_cost_per_trade: "0.00"
+  fx:
+    usd_per_quote: {USD: "1.00"}
+
+matching:
+  strike_tolerance_abs: "0"
+  max_expiry_delta_seconds: 60
+  review_expiry_delta_seconds: 300
+  allow_boundary_mismatch: false
+  require_same_resolution_source: true
+  source_equivalence_file: config/source_equivalence.yaml
+  manual_mappings_file: config/mappings.yaml
+  min_auto_confidence: "0.80"
+  title_similarity_review_threshold: "0.86"
+
+execution:
+  mode: automatic
+  legs_sequential: true
+  latency_ms_mean: 350
+  latency_ms_jitter: 250
+  price_drift_ticks_std: "0.7"
+  liquidity_decay_pct: "0.20"
+  leg_failure_prob: "0.03"
+  partial_fill_floor_pct: "0.35"
+  unwind_extra_slippage_ticks: 1
+  max_unwind_attempts: 2
+  rng_seed: null
+
+connectors:
+  kalshi:
+    base_url: https://api.elections.kalshi.com/trade-api/v2
+    page_limit: 1000
+    max_pages: 40
+    requests_per_second: 8
+    timeout_seconds: 12
+    max_retries: 4
+  polymarket:
+    gamma_url: https://gamma-api.polymarket.com
+    clob_url: https://clob.polymarket.com
+    page_limit: 500
+    max_pages: 40
+    requests_per_second: 8
+    timeout_seconds: 12
+    max_retries: 4
+
+universe:
+  categories: all
+  crypto_enabled: true
+  crypto_assets: [BTC, ETH]
+  crypto_intervals: ["5m", "15m", "1h", "1d"]
+  include_live_events: true
+  include_pre_event: true
+  max_time_to_expiry_hours: 240
