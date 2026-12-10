@@ -77,9 +77,11 @@ class KalshiConnector(MarketDataConnector):
         self,
         config: KalshiConnCfg,
         window_hours: int = WINDOW_HOURS,
+        include_sports: bool = True,
     ) -> None:
         self.config = config
         self.window_hours = window_hours
+        self.include_sports = include_sports
         self.last_stats: dict[str, Any] = {}
         self.http = ReadOnlyHttpClient(
             venue=self.venue.value,
@@ -118,6 +120,8 @@ class KalshiConnector(MarketDataConnector):
             liquidity=_optional_decimal(raw.get("liquidity")),
             accepting_orders=_status(raw.get("status")) == MarketStatus.OPEN,
             settled_result=raw.get("result"),
+            yes_label=raw.get("yes_sub_title") or None,
+            no_label=raw.get("no_sub_title") or None,
             fetched_at=datetime.now(timezone.utc),
         )
 
@@ -158,7 +162,7 @@ class KalshiConnector(MarketDataConnector):
                 if not market.market_id:
                     stats["invalid"] += 1
                     continue
-                if _is_sports_series(market.market_id):
+                if not self.include_sports and _is_sports_series(market.market_id):
                     stats["excluded_sports"] += 1
                     continue
                 stats["yielded"] += 1

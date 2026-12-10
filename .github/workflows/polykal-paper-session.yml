@@ -17,6 +17,10 @@ on:
         description: "Seconds between full market discovery + matching (price scans reuse the result in between)."
         required: true
         default: "300"
+      collect_samples:
+        description: "Before the session, save real sports market samples to reports/samples/ (diagnostic)."
+        type: boolean
+        default: false
       min_net_edge_pct:
         description: "Minimum net edge after fees/slippage, as a fraction (0.01 = 1%)."
         required: true
@@ -107,6 +111,11 @@ jobs:
         run: |
           python scripts/init_db.py
           python scripts/github_validate_state.py
+
+      - name: Collect sports market samples
+        if: ${{ inputs.collect_samples }}
+        continue-on-error: true
+        run: python scripts/sample_markets.py
 
       - name: Run paper session
         env:

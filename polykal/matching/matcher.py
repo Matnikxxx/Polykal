@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from ..config.settings import MatchingCfg
+from ..config.settings import MatchingCfg, SportsCfg
 from ..core.clock import Clock, SystemClock
 from ..core.models import (
     MatchDecision,
@@ -22,6 +22,7 @@ from ..core.models import (
     Venue,
 )
 from ..core.money import D
+from .sports import GameInfo, game_info
 
 
 _STOP_WORDS = {
@@ -221,8 +222,10 @@ class MarketMatcher:
         self,
         config: MatchingCfg,
         clock: Clock | None = None,
+        sports: SportsCfg | None = None,
     ) -> None:
         self.config = config
+        self.sports = sports or SportsCfg()
         self.clock = clock or SystemClock()
         self.manual_mappings = self._load_manual_mappings(
             config.manual_mappings_file
@@ -438,6 +441,8 @@ class MarketMatcher:
         kalshi: NormalizedMarket,
         polymarket: NormalizedMarket,
         parsed: tuple[ParsedTitle, ParsedTitle] | None = None,
+        games: tuple[GameInfo | None, GameInfo | None] | None = None,
+        ambiguous: bool = False,
     ) -> MatchDecision:
         if kalshi.venue is not Venue.KALSHI:
             raise ValueError("First market must be Kalshi")
@@ -449,6 +454,10 @@ class MarketMatcher:
 
         if manual:
             return manual
+
+        kg, pg = games or (game_info(kalshi), game_info(polymarket))
+        if kg or pg or polymarket.yes_label:
+            return self._sports_decision(kalshi, polymarket, kg, pg, ambiguous)
 
         left, right = parsed or (parse_title(kalshi.title), parse_title(polymarket.title))
 
@@ -581,6 +590,82 @@ class MarketMatcher:
             polarity=polarity,
         )
 
+    def _sports_decision(
+        self,
+        kalshi: NormalizedMarket,
+        polymarket: NormalizedMarket,
+        kg: GameInfo | None,
+        pg: GameInfo | None,
+        ambiguous: bool,
+    ) -> MatchDecision:
+        """Game markets: same league, same two teams, same local game date."""
+        evidence: dict[str, Any] = {
+            "kalshi_game": repr(kg), "polymarket_game": repr(pg),
+        }
+        polarity = "same"
+        hard: list[str] = []
+        reasons: list[str] = []
+
+        if kg is None or pg is None:
+            hard.append(
+                "Named-outcome market could not be resolved to the same game on "
+                "both venues (league, teams and date are required)"
+            )
+        elif kg.game_key != pg.game_key:
+            if kg.league != pg.league:
+                hard.append(f"Different leagues: {kg.league} vs {pg.league}")
+            elif kg.teams != pg.teams:
+                hard.append(f"Different teams: {kg.names} vs {pg.names}")
+            else:
+                hard.append(f"Different game dates: {kg.game_date} vs {pg.game_date}")
+        else:
+            polarity = "same" if kg.yes_team == pg.yes_team else "inverted"
+            reasons.append(
+                f"Same {kg.league} game on {kg.game_date}: {' vs '.join(pg.names)}"
+            )
+            reasons.append(
+                f"Kalshi YES = {kg.yes_team} wins; Polymarket first outcome = "
+                f"{pg.yes_team} wins ({polarity})"
+            )
+            if self.sports.trust_official_results:
+                reasons.append("Both settle on the official league result")
+            else:
+                ok, _, note = self._source_check(kalshi, polymarket)
+                (reasons if ok else hard).append(note)
+
+        if hard:
+            status, confidence = MatchStatus.REJECTED, D(0)
+            reasons = hard
+        elif ambiguous:
+            status, confidence = MatchStatus.REVIEW, D("0.80")
+            reasons.append(
+                "More than one game between these teams on this date "
+                "(e.g. doubleheader); manual review required"
+            )
+        elif kg.league not in self.sports.auto_approve_leagues:
+            status, confidence = MatchStatus.REVIEW, D("0.80")
+            reasons.append(
+                f"{kg.league} games can end tied or be voided differently per "
+                "venue; not in sports.auto_approve_leagues"
+            )
+        else:
+            status = MatchStatus.APPROVED
+            confidence = D("0.96") if polarity == "same" else D("0.95")
+            reasons.append("Passed sports equivalence checks")
+
+        return MatchDecision(
+            match_id=_match_id(kalshi.market_id, polymarket.market_id),
+            kalshi_market_id=kalshi.market_id,
+            polymarket_market_id=polymarket.market_id,
+            status=status,
+            confidence=confidence,
+            method="sports",
+            reasons=reasons,
+            evidence=evidence,
+            created_at=self.clock.now(),
+            polarity=polarity,
+        )
+
     def match_all(
         self,
         kalshi_markets: list[NormalizedMarket],
@@ -609,7 +694,40 @@ class MarketMatcher:
         decisions: list[MatchDecision] = []
         compared = 0
 
+        # Sports games are paired by game key, not by title words.
+        p_games = {m.market_id: game_info(m) for m in polymarket_markets}
+        k_games = {m.market_id: game_info(m) for m in kalshi_markets}
+        p_by_game: dict[tuple, list[str]] = {}
+        for p_id, g in p_games.items():
+            if g:
+                p_by_game.setdefault(g.game_key, []).append(p_id)
+        k_events: dict[tuple, set[str]] = {}
+        for m in kalshi_markets:
+            g = k_games[m.market_id]
+            if g:
+                k_events.setdefault(g.game_key, set()).add(m.event_id or m.market_id)
+        ambiguous_games = {k for k, ids in p_by_game.items() if len(ids) > 1} | {
+            k for k, events in k_events.items() if len(events) > 1
+        }
+        named = {m.market_id for m in polymarket_markets if m.yes_label}
+
         for kalshi in kalshi_markets:
+            kg = k_games[kalshi.market_id]
+            if kg:
+                game_ids = p_by_game.get(kg.game_key, [])
+                for p_id in game_ids:
+                    compared += 1
+                    decisions.append(self.compare(
+                        kalshi, poly_by_id[p_id], games=(kg, p_games[p_id]),
+                        ambiguous=kg.game_key in ambiguous_games,
+                    ))
+                # Manual mappings are always compared, sports or not.
+                for p_id in set(manual_by_kalshi.get(kalshi.market_id, [])) - set(game_ids):
+                    if p_id in poly_by_id:
+                        compared += 1
+                        decisions.append(self.compare(kalshi, poly_by_id[p_id]))
+                continue
+
             left = parse_title(kalshi.title)
             candidate_ids: list[str] = list(untimed)
             close = kalshi.effective_close or kalshi.close_time
@@ -625,6 +743,8 @@ class MarketMatcher:
             candidates: list[MatchDecision] = []
 
             for p_id in dict.fromkeys(candidate_ids):
+                if p_id in named and p_id not in manual_ids:
+                    continue  # named outcomes only pair through the sports path
                 right = parsed_poly[p_id]
                 if p_id not in manual_ids and (
                     _jaccard(left.tokens, right.tokens) < self.prefilter_jaccard
@@ -663,6 +783,13 @@ class MarketMatcher:
             if decision.status is not MatchStatus.APPROVED:
                 continue
             k_id, p_id = decision.kalshi_market_id, decision.polymarket_market_id
+            if decision.method == "sports" and p_id in used_p:
+                # The other team's Kalshi market for the same game; redundant.
+                decision.status = MatchStatus.REJECTED
+                decision.reasons.append(
+                    "Redundant: another Kalshi market already covers this game"
+                )
+                continue
             if decision.method != "manual" and (k_id in used_k or p_id in used_p):
                 decision.status = MatchStatus.REVIEW
                 decision.reasons.append(

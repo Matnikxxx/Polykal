@@ -69,6 +69,10 @@ class NormalizedMarket(Base):
     liquidity: Decimal | None = None
     accepting_orders: bool = True
     settled_result: str | None = None
+    # Outcome names when they are not plain Yes/No (e.g. team names).
+    yes_label: str | None = None
+    no_label: str | None = None
+    slug: str | None = None
     fetched_at: datetime
 
     @property

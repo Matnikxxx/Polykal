@@ -170,6 +170,15 @@ class UniverseCfg(_M):
     include_pre_event: bool = True
     max_time_to_expiry_hours: int = 240
     exclude_title_keywords: list[str] = Field(default_factory=list)
+    include_sports: bool = True
+
+
+class SportsCfg(_M):
+    # Leagues whose games cannot end tied: auto-approved when everything matches.
+    auto_approve_leagues: list[str] = Field(default_factory=lambda: ["NBA", "NHL", "MLB"])
+    # Sports settle on the official league result, so differing source URLs
+    # on the two venues do not block a sports match.
+    trust_official_results: bool = True
 
 
 class Settings(_M):
@@ -183,6 +192,7 @@ class Settings(_M):
     matching: MatchingCfg = MatchingCfg()
     execution: ExecutionCfg = ExecutionCfg()
     recovery: RecoveryCfg = RecoveryCfg()
+    sports: SportsCfg = SportsCfg()
     connectors: ConnectorsCfg = ConnectorsCfg()
     universe: UniverseCfg = UniverseCfg()
 
