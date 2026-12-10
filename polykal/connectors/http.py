@@ -115,11 +115,7 @@ class ReadOnlyHttpClient:
                 response.raise_for_status()
                 return response.json()
 
-            except (
-                httpx.TimeoutException,
-                httpx.NetworkError,
-                httpx.RemoteProtocolError,
-            ) as exc:
+            except httpx.TransportError as exc:  # timeouts, network, proxy, protocol
                 last_error = exc
 
                 if attempt >= self.max_retries:

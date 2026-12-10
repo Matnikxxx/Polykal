@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from polykal.portfolio.metrics import compute_metrics  # noqa: E402
 
 BANNER = "PAPER TRADING ONLY — NO REAL MONEY — NO LIVE ORDERS"
 
@@ -160,8 +164,14 @@ tabs = st.tabs(
         "Risk management",
         "Market discovery",
         "System health",
+        "Unhedged & recovery",
+        "Orders & fills",
+        "Sessions & performance",
     ]
 )
+
+with connect() as _cx:
+    METRICS = compute_metrics(_cx)
 
 with tabs[0]:
     cash = float(kv("cash_balance", "0"))
@@ -173,20 +183,14 @@ with tabs[0]:
         FROM positions
         WHERE status IN (
             'open',
+            'hedged',
             'unhedged',
             'partially_hedged'
         )
         """
     )
 
-    exposure = (
-        pd.to_numeric(
-            positions["capital_at_risk"],
-            errors="coerce",
-        ).fillna(0).sum()
-        if not positions.empty
-        else 0
-    )
+    exposure = METRICS["invested"]
 
     recent_scan = query(
         """
@@ -220,6 +224,17 @@ with tabs[0]:
         "Paper trades",
         total_trades,
     )
+
+    a, b, c, d = st.columns(4)
+    a.metric("Equity", f"${float(METRICS['equity']):,.2f}")
+    b.metric("Realized PnL", f"${float(METRICS['realized_pnl']):,.2f}")
+    c.metric("Unrealized PnL", f"${float(METRICS['unrealized_pnl']):,.2f}")
+    d.metric("Unhedged exposure", f"${float(METRICS['unhedged_exposure']):,.2f}")
+    e, f, g, h = st.columns(4)
+    e.metric("Bot status", kv("bot_status", "unknown"))
+    f.metric("Last successful scan", kv("last_successful_scan", "never")[:19])
+    g.metric("Fees", f"${float(METRICS['fees']):,.2f}")
+    h.metric("Slippage", f"${float(METRICS['slippage']):,.2f}")
 
     st.subheader("Latest scan")
     show_table(
@@ -258,7 +273,11 @@ with tabs[1]:
             net_edge_pct,
             qualified,
             status,
-            reasons_json
+            reasons_json,
+            fees_total,
+            slippage_cost,
+            available_liquidity,
+            max_spread
         FROM opportunities
         ORDER BY created_at DESC
         LIMIT 500
@@ -574,6 +593,71 @@ with tabs[6]:
     show_table(
         events,
         "No system events have been recorded.",
+    )
+
+with tabs[7]:
+    show_table(
+        query(
+            """
+            SELECT position_id, status, hedged_qty, unhedged_qty, cost_basis,
+                   market_value, recovery_status, recovery_deadline, opened_at
+            FROM positions
+            WHERE status IN ('unhedged', 'partially_hedged')
+            ORDER BY opened_at DESC
+            """
+        ),
+        "No unhedged or partially hedged positions.",
+    )
+    st.subheader("Recovery actions")
+    show_table(
+        query("SELECT * FROM recovery_actions ORDER BY id DESC LIMIT 500"),
+        "No recovery actions recorded.",
+    )
+
+with tabs[8]:
+    show_table(
+        query(
+            """
+            SELECT created_at, order_id, trade_id, venue, side, leg, action,
+                   purpose, intent_qty, filled_qty, limit_price, avg_price,
+                   fees, slippage, status, reason
+            FROM orders ORDER BY created_at DESC LIMIT 500
+            """
+        ),
+        "No paper orders recorded.",
+    )
+    st.subheader("Fills")
+    show_table(
+        query("SELECT * FROM fills ORDER BY id DESC LIMIT 500"),
+        "No fills recorded.",
+    )
+
+with tabs[9]:
+    perf = {
+        k: (str(v) if v is not None else "n/a")
+        for k, v in METRICS.items()
+        if k != "platforms"
+    }
+    show_table(
+        pd.DataFrame([{"metric": k, "value": v} for k, v in perf.items()]),
+        "No metrics.",
+    )
+    st.subheader("Platform performance")
+    show_table(
+        pd.DataFrame(
+            [{"platform": k, **{kk: str(vv) for kk, vv in v.items()}}
+             for k, v in METRICS["platforms"].items()]
+        ),
+        "No platform activity.",
+    )
+    equity = query("SELECT created_at, equity FROM equity_snapshots ORDER BY id")
+    if not equity.empty:
+        equity["equity"] = pd.to_numeric(equity["equity"], errors="coerce")
+        st.line_chart(equity, x="created_at", y="equity")
+    st.subheader("Sessions")
+    show_table(
+        query("SELECT * FROM sessions ORDER BY started_at DESC LIMIT 100"),
+        "No sessions recorded.",
     )
 
 st.caption(

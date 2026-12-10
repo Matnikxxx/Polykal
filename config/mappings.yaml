@@ -1,1 +1,12 @@
+# Reviewed Kalshi <-> Polymarket mappings. Each session exports review
+# candidates to reports/review_queue.yaml in this same format.
+# approved: true trades the pair; approved: false blocks it permanently.
+# inverted: true means Kalshi YES settles like Polymarket NO.
+#
+# mappings:
+#   - kalshi_market_id: KXEXAMPLE-26DEC31-T100
+#     polymarket_market_id: "0xconditionid..."
+#     approved: true
+#     inverted: false
+#     note: "Same event, same source, same deadline (reviewed 2026-12-10)"
 mappings: []

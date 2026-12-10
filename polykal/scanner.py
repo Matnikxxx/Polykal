@@ -3,339 +3,478 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from .arbitrage.engine import ArbitrageEngine
 from .config.settings import Settings
+from .connectors.base import MarketDataConnector
 from .connectors.kalshi import KalshiConnector
 from .connectors.polymarket import PolymarketConnector
+from .core.clock import Clock, SystemClock, parse_ts
 from .core.guard import PAPER_BANNER, assert_paper_only
-from .core.models import MatchStatus, Side, Venue
+from .core.logging_setup import log_event
+from .core.models import MatchStatus, NormalizedMarket, OrderBook, Side, Venue
 from .database.db import Database
 from .database.repository import Repository
 from .discovery.service import DiscoveryService
-from .execution.paper import PaperExecutor
+from .execution.paper import DuplicateExecution, PaperExecutor
+from .execution.recovery import RecoveryManager
 from .matching.matcher import MarketMatcher
 from .monitoring.health import HealthMonitor
-from .orderbooks.book import normalise_book
+from .orderbooks.book import normalise_book, validate_book
 from .portfolio.accounting import PortfolioAccounting
 from .risk.engine import RiskEngine
 
 log = logging.getLogger(__name__)
 
+BookKey = tuple[Venue, str, Side]
+
+
+class StopRequested(Exception):
+    pass
+
 
 class Scanner:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        connectors: list[MarketDataConnector] | None = None,
+        session_id: str | None = None,
+        clock: Clock | None = None,
+        sleep=None,
+    ) -> None:
         assert_paper_only(settings.mode)
 
         self.settings = settings
+        self.session_id = session_id
+        self.clock = clock or SystemClock()
         self.stop_requested = asyncio.Event()
 
-        self.kalshi = KalshiConnector(
-            settings.connectors.kalshi
-        )
-        self.polymarket = PolymarketConnector(
-            settings.connectors.polymarket
-        )
-        self.connectors = [
-            self.kalshi,
-            self.polymarket,
-        ]
+        if connectors is None:
+            window = settings.universe.max_time_to_expiry_hours
+            sports = settings.universe.include_sports
+            connectors = [
+                KalshiConnector(
+                    settings.connectors.kalshi, window_hours=window, include_sports=sports
+                ),
+                PolymarketConnector(
+                    settings.connectors.polymarket, window_hours=window, include_sports=sports
+                ),
+            ]
+        self.connectors = connectors
+        self.by_venue = {c.venue: c for c in connectors}
+        self.kalshi = self.by_venue.get(Venue.KALSHI)
+        self.polymarket = self.by_venue.get(Venue.POLYMARKET)
 
         self.database = Database(settings.database.path)
-        self.repository = Repository(
-            self.database,
-            settings.capital.starting_capital,
-        )
+        self.repository = Repository(self.database, settings.capital.starting_capital)
 
-        self.discovery = DiscoveryService(
-            settings,
-            self.connectors,
-        )
-        self.matcher = MarketMatcher(settings.matching)
-        self.arbitrage = ArbitrageEngine(settings)
-        self.risk = RiskEngine(
-            settings,
-            self.repository,
-        )
-        self.executor = PaperExecutor(settings)
-        self.portfolio = PortfolioAccounting(
-            self.repository
-        )
-        self.health = HealthMonitor()
-        self.book_semaphore = asyncio.Semaphore(
-            settings.runtime.max_concurrent_book_fetches
-        )
+        self.discovery = DiscoveryService(settings, self.connectors, self.clock)
+        self.matcher = MarketMatcher(settings.matching, self.clock, settings.sports)
+        self.arbitrage = ArbitrageEngine(settings, self.clock)
+        self.risk = RiskEngine(settings, self.repository, self.clock)
+        self.executor = PaperExecutor(settings, self.clock, sleep=sleep)
+        self.recovery = RecoveryManager(settings, self.executor)
+        self.portfolio = PortfolioAccounting(self.repository, settings, self.clock)
+        self.health = HealthMonitor(self.clock)
+        self.book_semaphore = asyncio.Semaphore(settings.runtime.max_concurrent_book_fetches)
+        self.markets: dict[tuple[Venue, str], NormalizedMarket] = {}
+        self.last_scan: dict[str, Any] = {}
+        self._universe: dict[str, Any] | None = None
+        self._discovered_at = None
+
+    # ----- control ------------------------------------------------------
 
     def request_stop(self) -> None:
         self.stop_requested.set()
 
-    async def _book(
-        self,
-        connector,
-        market,
-        side: Side,
-    ):
-        async with self.book_semaphore:
-            book = await connector.get_order_book(
-                market,
-                side,
-            )
-            return normalise_book(
-                book,
-                self.settings.arbitrage.depth_levels,
-            )
+    def _check_stop(self) -> None:
+        if self.stop_requested.is_set():
+            raise StopRequested()
 
-    async def _fetch_books(
-        self,
-        kalshi_market,
-        polymarket_market,
-    ):
-        requests = [
-            self._book(
-                self.kalshi,
-                kalshi_market,
-                Side.YES,
-            ),
-            self._book(
-                self.kalshi,
-                kalshi_market,
-                Side.NO,
-            ),
-            self._book(
-                self.polymarket,
-                polymarket_market,
-                Side.YES,
-            ),
-            self._book(
-                self.polymarket,
-                polymarket_market,
-                Side.NO,
-            ),
-        ]
+    # ----- order books --------------------------------------------------
 
-        results = await asyncio.gather(
-            *requests,
-            return_exceptions=True,
+    def _market_for(self, venue: Venue, market_id: str, token: str | None, side: Side) -> NormalizedMarket:
+        known = self.markets.get((venue, market_id))
+        if known is not None:
+            return known
+        return NormalizedMarket(
+            venue=venue,
+            market_id=market_id,
+            title=market_id,
+            yes_token=token if side is Side.YES else None,
+            no_token=token if side is Side.NO else None,
+            fetched_at=self.clock.now(),
         )
 
+    async def fetch_book(
+        self,
+        venue: Venue,
+        market_id: str,
+        side: Side,
+        token: str | None = None,
+    ) -> OrderBook | None:
+        connector = self.by_venue.get(venue)
+        if connector is None:
+            return None
+        market = self._market_for(venue, market_id, token, side)
+        component = f"{venue.value}_books"
+        started = time.monotonic()
+        try:
+            async with self.book_semaphore:
+                book = await connector.get_order_book(market, side)
+        except Exception as exc:
+            self.health.failure(component, str(exc))
+            log_event(
+                log, logging.WARNING,
+                f"Book fetch failed {venue.value} {market_id} {side.value}: {exc}",
+                component="orderbooks", venue=venue.value, market_id=market_id,
+            )
+            return None
+        book = normalise_book(book, self.settings.arbitrage.depth_levels)
+        self.health.success(
+            component, "Order book fetched",
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+        self.portfolio.mark(venue, market_id, side, book.best_bid.price if book.best_bid else None)
+        return book
+
+    async def _fetch_pair_books(
+        self,
+        kalshi_market: NormalizedMarket,
+        polymarket_market: NormalizedMarket,
+    ) -> dict[tuple[Venue, Side], OrderBook]:
         keys = [
-            (Venue.KALSHI, Side.YES),
-            (Venue.KALSHI, Side.NO),
-            (Venue.POLYMARKET, Side.YES),
-            (Venue.POLYMARKET, Side.NO),
+            (kalshi_market, Side.YES),
+            (kalshi_market, Side.NO),
+            (polymarket_market, Side.YES),
+            (polymarket_market, Side.NO),
         ]
+        both = getattr(self.kalshi, "get_order_books", None)
+        if both is not None:
+            # One Kalshi request yields both sides (NO asks = 1 - YES bids).
+            async def kalshi_pair():
+                try:
+                    async with self.book_semaphore:
+                        pair = await both(kalshi_market)
+                except Exception as exc:
+                    self.health.failure("kalshi_books", str(exc))
+                    return [None, None]
+                self.health.success("kalshi_books", "Order book fetched")
+                out = []
+                for side in (Side.YES, Side.NO):
+                    book = normalise_book(pair[side], self.settings.arbitrage.depth_levels)
+                    self.portfolio.mark(
+                        Venue.KALSHI, kalshi_market.market_id, side,
+                        book.best_bid.price if book.best_bid else None,
+                    )
+                    out.append(book)
+                return out
 
-        books = {}
-
-        for key, result in zip(keys, results):
-            if isinstance(result, Exception):
-                log.warning(
-                    "Book fetch failed for %s %s: %s",
-                    key[0].value,
-                    key[1].value,
-                    result,
-                )
+            kalshi_books, *poly_books = await asyncio.gather(
+                kalshi_pair(),
+                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.YES),
+                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.NO),
+            )
+            results = [*kalshi_books, *poly_books]
+        else:
+            results = await asyncio.gather(
+                *(self.fetch_book(m.venue, m.market_id, side) for m, side in keys)
+            )
+        now = self.clock.now()
+        books: dict[tuple[Venue, Side], OrderBook] = {}
+        for (market, side), book in zip(keys, results):
+            if book is None:
                 continue
-
-            books[key] = result
-
+            problem = validate_book(book, now, self.settings.risk.max_book_age_seconds)
+            if problem and not book.asks:
+                continue
+            books[(market.venue, side)] = book
         return books
 
-    async def scan_once(self) -> None:
-        scan_id = self.repository.start_scan()
-        opportunity_count = 0
-        approved_match_count = 0
-        kalshi_count = 0
-        polymarket_count = 0
+    # ----- open positions: marks, recovery, settlement -------------------
+
+    async def manage_positions(self) -> dict[str, int]:
+        summary = {"checked": 0, "recovered": 0, "settled": 0, "awaiting_settlement": 0}
+        now = self.clock.now()
+
+        for position in self.repository.active_positions():
+            self._check_stop()
+            position_id = position["position_id"]
+            state = self.portfolio.load_state(position_id)
+            if state is None:
+                continue  # legacy position without leg records
+            summary["checked"] += 1
+            tokens = {leg.leg: leg.token for leg in (state.a, state.b)}
+
+            closes = [leg.close_time for leg in (state.a, state.b) if leg.close_time]
+            if closes and all(c <= now for c in closes):
+                results: dict[str, str] = {}
+                for leg in (state.a, state.b):
+                    connector = self.by_venue.get(leg.venue)
+                    try:
+                        result = await connector.get_market_result(leg.market_id) if connector else None
+                    except Exception as exc:
+                        self.health.failure(f"{leg.venue.value}_settlement", str(exc))
+                        result = None
+                    if result:
+                        results[leg.leg] = result
+                if len(results) == 2:
+                    self.portfolio.settle(position_id, results)
+                    summary["settled"] += 1
+                else:
+                    summary["awaiting_settlement"] += 1
+                continue
+
+            for leg in (state.a, state.b):
+                if leg.qty > 0:
+                    await self.fetch_book(leg.venue, leg.market_id, leg.side, tokens[leg.leg])
+
+            if state.unhedged_qty == 0:
+                continue
+
+            deadline = parse_ts(position.get("recovery_deadline"))
+            force = deadline is None or now >= deadline
+
+            async def _books(venue, market_id, side, _tokens=tokens, _state=state):
+                leg = _state.a if _state.a.market_id == market_id else _state.b
+                return await self.fetch_book(venue, market_id, side, _tokens[leg.leg])
+
+            steps = await self.recovery.recover(state, _books, force=force, immediate=False)
+            self.portfolio.apply_recovery(state, steps)
+            summary["recovered"] += int(state.unhedged_qty == 0)
+
+        return summary
+
+    # ----- scanning -----------------------------------------------------
+
+    def _discovery_due(self) -> bool:
+        if self._universe is None or self._discovered_at is None:
+            return True
+        age = (self.clock.now() - self._discovered_at).total_seconds()
+        return age >= self.settings.runtime.discovery_interval_seconds
+
+    async def _refresh_universe(self, discovery_stats, scan_errors) -> None:
+        """Slow path: page every market, match, and cache the approved pairs."""
+        discovery = await self.discovery.discover()
+        self._check_stop()
+        kalshi_markets = discovery.by_venue.get(Venue.KALSHI, [])
+        polymarket_markets = discovery.by_venue.get(Venue.POLYMARKET, [])
+        self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
+        self.repository.upsert_markets(discovery.markets)
+
+        errors: list[str] = []
+        for venue in Venue:
+            component = f"{venue.value}_discovery"
+            if venue in discovery.errors:
+                error = discovery.errors[venue]
+                errors.append(f"{venue.value}: {error}")
+                self.health.failure(component, error)
+                self.repository.system_event("ERROR", component, error)
+            else:
+                self.health.success(
+                    component, "Discovery complete",
+                    market_count=len(discovery.by_venue.get(venue, [])),
+                )
+
+        decisions = await asyncio.to_thread(
+            self.matcher.match_all, kalshi_markets, polymarket_markets
+        )
+        self._check_stop()
+        self.repository.save_matches(decisions)
+        for decision in decisions:
+            if decision.status is not MatchStatus.REJECTED:
+                log_event(
+                    log, logging.INFO,
+                    f"Match {decision.status.value}: {decision.kalshi_market_id} ~ "
+                    f"{decision.polymarket_market_id} ({decision.confidence:.2f})",
+                    component="matching",
+                    match_id=decision.match_id,
+                    reasons=decision.reasons,
+                )
+        pairs = []
+        for d in decisions:
+            if d.status is not MatchStatus.APPROVED:
+                continue
+            k = self.markets.get((Venue.KALSHI, d.kalshi_market_id))
+            p = self.markets.get((Venue.POLYMARKET, d.polymarket_market_id))
+            if k and p:
+                pairs.append((d, k, p))
+        self._universe = {
+            "kalshi": len(kalshi_markets),
+            "polymarket": len(polymarket_markets),
+            "review": sum(d.status is MatchStatus.REVIEW for d in decisions),
+            "pairs": pairs,
+            "complete": discovery.complete,
+            "errors": errors,
+            "stats": {**discovery.stats, "matching": self.matcher.last_stats},
+        }
+        self._discovered_at = self.clock.now()
+
+    async def scan_once(self) -> dict[str, Any]:
+        scan_id = self.repository.start_scan(self.session_id)
+        started = time.monotonic()
+        counts = {
+            "kalshi": 0, "polymarket": 0, "approved": 0, "review": 0,
+            "opportunities": 0, "executable": 0, "executed": 0, "rejected": 0,
+        }
         scan_errors: list[str] = []
+        discovery_stats: dict[str, Any] = {}
+        complete = False
+        status = "failed"
 
         try:
-            discovery = await self.discovery.discover()
+            discovery_stats["positions"] = await self.manage_positions()
+            self._check_stop()
 
-            kalshi_markets = discovery.by_venue.get(
-                Venue.KALSHI,
-                [],
-            )
-            polymarket_markets = discovery.by_venue.get(
-                Venue.POLYMARKET,
-                [],
-            )
+            if self._discovery_due():
+                await self._refresh_universe(discovery_stats, scan_errors)
+            else:
+                discovery_stats["discovery"] = "cached"
+            u = self._universe
+            counts["kalshi"], counts["polymarket"] = u["kalshi"], u["polymarket"]
+            counts["review"] = u["review"]
+            discovery_stats.update(u["stats"])
+            complete = u["complete"]
+            scan_errors.extend(u["errors"])
 
-            kalshi_count = len(kalshi_markets)
-            polymarket_count = len(polymarket_markets)
-
-            for market in discovery.markets:
-                self.repository.upsert_market(market)
-
-            for venue, error in discovery.errors.items():
-                scan_errors.append(
-                    f"{venue.value}: {error}"
+            now = self.clock.now()
+            pairs = [
+                (d, k, p) for d, k, p in u["pairs"]
+                if not any(t and t <= now for t in (k.effective_close, p.effective_close))
+            ]
+            limit = self.settings.runtime.max_matches_per_scan
+            if len(pairs) > limit:
+                scan_errors.append(f"Only {limit} of {len(pairs)} approved matches evaluated")
+                complete = False
+            counts["approved"] = len(pairs[:limit])
+            self._check_stop()
+            # Pairs are priced concurrently; the book semaphore and the
+            # per-venue rate limiter cap the request rate.
+            await asyncio.gather(
+                *(
+                    self._evaluate_match(scan_id, d, k, p, counts)
+                    for d, k, p in pairs[:limit]
                 )
-                self.health.failure(
-                    f"{venue.value}_discovery",
-                    error,
-                )
-                self.repository.system_event(
-                    "ERROR",
-                    f"{venue.value}_discovery",
-                    error,
-                )
-
-            for venue in Venue:
-                if venue not in discovery.errors:
-                    self.health.success(
-                        f"{venue.value}_discovery",
-                        "Discovery completed",
-                        market_count=len(
-                            discovery.by_venue.get(venue, [])
-                        ),
-                    )
-
-            decisions = self.matcher.match_all(
-                kalshi_markets,
-                polymarket_markets,
             )
 
-            kalshi_index = {
-                market.market_id: market
-                for market in kalshi_markets
-            }
-            polymarket_index = {
-                market.market_id: market
-                for market in polymarket_markets
-            }
+            status = "complete" if complete and not scan_errors else "partial"
+            self.repository.set_kv("last_successful_scan", self.clock.now().isoformat())
 
-            for decision in decisions:
-                self.repository.save_match(decision)
-
-                if decision.status is not MatchStatus.APPROVED:
-                    continue
-
-                kalshi_market = kalshi_index.get(
-                    decision.kalshi_market_id
-                )
-                polymarket_market = polymarket_index.get(
-                    decision.polymarket_market_id
-                )
-
-                if not kalshi_market or not polymarket_market:
-                    continue
-
-                approved_match_count += 1
-
-                books = await self._fetch_books(
-                    kalshi_market,
-                    polymarket_market,
-                )
-
-                opportunities = self.arbitrage.evaluate(
-                    decision,
-                    kalshi_market,
-                    polymarket_market,
-                    books,
-                )
-
-                for opportunity in opportunities:
-                    opportunity.scan_id = scan_id
-                    opportunity_count += 1
-                    self.repository.save_opportunity(
-                        opportunity,
-                        scan_id,
-                    )
-
-                    if not opportunity.qualified:
-                        continue
-
-                    risk_decision = self.risk.evaluate(
-                        opportunity
-                    )
-
-                    if not risk_decision.approved:
-                        log.info(
-                            "Risk rejected %s: %s",
-                            opportunity.opportunity_id,
-                            risk_decision.reason,
-                        )
-                        continue
-
-                    trade = await self.executor.execute(
-                        opportunity,
-                        risk_decision.approved_qty,
-                    )
-                    self.portfolio.record(
-                        opportunity,
-                        trade,
-                    )
-
-                    log.info(
-                        "Paper trade %s: status=%s hedged=%d unhedged=%d",
-                        trade.trade_id,
-                        trade.status,
-                        trade.hedged_qty,
-                        trade.unhedged_qty,
-                    )
-
-            status = (
-                "partial"
-                if discovery.errors
-                else "complete"
-            )
-
+        except StopRequested:
+            status = "stopped"
+            scan_errors.append("Stop requested during scan")
+        except asyncio.CancelledError:
+            status = "cancelled"
+            scan_errors.append("Scan cancelled")
+            raise
+        except Exception as exc:
+            log.exception("Scan %d failed", scan_id)
+            scan_errors.append(str(exc))
+            self.repository.system_event("ERROR", "scanner", str(exc))
+        finally:
+            discovery_stats["health"] = self.health.snapshot()
+            discovery_stats["seconds"] = round(time.monotonic() - started, 2)
             self.repository.finish_scan(
                 scan_id,
                 status=status,
-                kalshi_count=kalshi_count,
-                polymarket_count=polymarket_count,
-                approved_matches=approved_match_count,
-                opportunities=opportunity_count,
-                error=(
-                    "; ".join(scan_errors)
-                    if scan_errors
-                    else None
-                ),
+                kalshi_count=counts["kalshi"],
+                polymarket_count=counts["polymarket"],
+                approved_matches=counts["approved"],
+                opportunities=counts["opportunities"],
+                error="; ".join(scan_errors) or None,
+                discovery=discovery_stats,
+                review_matches=counts["review"],
+                executed=counts["executed"],
+                rejected=counts["rejected"],
+                complete=complete and status == "complete",
             )
+            with suppress(Exception):
+                self.portfolio.snapshot(self.session_id)
+            self.repository.set_kv("bot_status", f"scan_{status}")
 
-            log.info(
-                "Scan %d finished: status=%s markets=%d/%d "
-                "approved_matches=%d opportunities=%d",
-                scan_id,
-                status,
-                kalshi_count,
-                polymarket_count,
-                approved_match_count,
-                opportunity_count,
-            )
-
-        except Exception as exc:
-            log.exception("Scan %d failed", scan_id)
-
-            self.repository.finish_scan(
-                scan_id,
-                status="failed",
-                kalshi_count=kalshi_count,
-                polymarket_count=polymarket_count,
-                approved_matches=approved_match_count,
-                opportunities=opportunity_count,
-                error=str(exc),
-            )
-
-            self.repository.system_event(
-                "ERROR",
-                "scanner",
-                str(exc),
-            )
-
-    async def run(self, once: bool = False) -> None:
-        stop_file = Path(
-            self.settings.runtime.stop_file
+        log_event(
+            log, logging.INFO,
+            f"Scan {scan_id} {status}: markets={counts['kalshi']}/{counts['polymarket']} "
+            f"approved={counts['approved']} review={counts['review']} "
+            f"opportunities={counts['opportunities']} executed={counts['executed']}",
+            component="scanner", scan_id=scan_id, status=status, **counts,
         )
-        stop_file.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        self.last_scan = {"scan_id": scan_id, "status": status, **counts}
+        return self.last_scan
 
+    async def _evaluate_match(self, scan_id, decision, kalshi_market, poly_market, counts) -> None:
+        books = await self._fetch_pair_books(kalshi_market, poly_market)
+        opportunities = self.arbitrage.evaluate(decision, kalshi_market, poly_market, books)
+
+        for opportunity in opportunities:
+            opportunity.scan_id = scan_id
+            counts["opportunities"] += 1
+            self.repository.save_opportunity(opportunity, scan_id)
+
+            if not opportunity.qualified:
+                counts["rejected"] += 1
+                log_event(
+                    log, logging.INFO,
+                    f"Opportunity rejected {opportunity.label}: "
+                    + "; ".join(opportunity.reasons),
+                    component="arbitrage",
+                    opportunity_id=opportunity.opportunity_id,
+                    net_edge_pct=str(opportunity.net_edge_pct),
+                )
+                continue
+
+            counts["executable"] += 1
+            log_event(
+                log, logging.INFO,
+                f"Arbitrage detected {opportunity.label}: qty={opportunity.qty} "
+                f"net={opportunity.net_profit:.4f} edge={opportunity.net_edge_pct:.4f}",
+                component="arbitrage",
+                opportunity_id=opportunity.opportunity_id,
+                match_id=opportunity.match_id,
+            )
+            decision_risk = self.risk.evaluate(opportunity)
+            if not decision_risk.approved:
+                counts["rejected"] += 1
+                continue
+
+            self._check_stop()
+            tokens = {
+                (opportunity.leg_a.venue, opportunity.leg_a.market_id): opportunity.leg_a.token,
+                (opportunity.leg_b.venue, opportunity.leg_b.market_id): opportunity.leg_b.token,
+            }
+
+            async def provider(venue, market_id, side):
+                return await self.fetch_book(venue, market_id, side, tokens.get((venue, market_id)))
+
+            task = asyncio.ensure_future(
+                self.executor.execute(
+                    opportunity, decision_risk.approved_qty, books,
+                    book_provider=provider, recovery=self.recovery,
+                )
+            )
+            try:
+                # Shielded so cancellation cannot cut a trade in half: on
+                # cancel the trade finishes, is recorded, then we re-raise.
+                trade = await asyncio.shield(task)
+            except DuplicateExecution as exc:
+                log.warning("%s", exc)
+                continue
+            except asyncio.CancelledError:
+                trade = await task
+                self.portfolio.record(opportunity, trade, self.session_id)
+                raise
+            self.portfolio.record(opportunity, trade, self.session_id)
+            counts["executed"] += 1
+
+    async def run(self, once: bool = False) -> str:
+        """Scan until stopped. Returns the reason the loop ended."""
+        stop_file = Path(self.settings.runtime.stop_file)
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
         if stop_file.exists():
             stop_file.unlink()
 
@@ -343,23 +482,31 @@ class Scanner:
         print(PAPER_BANNER)
         print("=" * len(PAPER_BANNER))
 
-        self.repository.system_event(
-            "INFO",
-            "scanner",
-            "Scanner started",
-            {"paper_only": True},
-        )
+        self.repository.system_event("INFO", "scanner", "Scanner started", {"paper_only": True})
+        self.repository.set_kv("bot_status", "running")
+        reason = "completed"
 
         try:
             while not self.stop_requested.is_set():
                 if stop_file.exists():
-                    log.info(
-                        "Safe-stop file detected: %s",
-                        stop_file,
-                    )
+                    log.info("Safe-stop file detected: %s", stop_file)
+                    reason = "stop_file"
                     break
 
-                await self.scan_once()
+                scan = asyncio.create_task(self.scan_once())
+                stopper = asyncio.create_task(self.stop_requested.wait())
+                done, _ = await asyncio.wait({scan, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                if scan not in done:
+                    # Give the scan a short grace period to reach a safe point.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(scan), self.settings.runtime.stop_grace_seconds
+                        )
+                    except asyncio.TimeoutError:
+                        scan.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await scan
+                stopper.cancel()
 
                 if once:
                     break
@@ -367,43 +514,27 @@ class Scanner:
                 try:
                     await asyncio.wait_for(
                         self.stop_requested.wait(),
-                        timeout=(
-                            self.settings.runtime
-                            .scan_interval_seconds
-                        ),
+                        timeout=self.settings.runtime.scan_interval_seconds,
                     )
                 except asyncio.TimeoutError:
                     pass
-
         finally:
+            if self.stop_requested.is_set() and reason == "completed":
+                reason = "stop_requested"
             await asyncio.gather(
-                *(
-                    connector.close()
-                    for connector in self.connectors
-                ),
+                *(connector.close() for connector in self.connectors),
                 return_exceptions=True,
             )
-
-            self.repository.system_event(
-                "INFO",
-                "scanner",
-                "Scanner stopped safely",
-            )
-            log.info("Scanner stopped safely")
+            self.repository.set_kv("bot_status", "stopped")
+            self.repository.set_kv("bot_stopped_at", datetime.now(timezone.utc).isoformat())
+            self.repository.system_event("INFO", "scanner", "Scanner stopped safely", {"reason": reason})
+            log.info("Scanner stopped safely (%s)", reason)
+        return reason
 
 
 def install_signal_handlers(scanner: Scanner) -> None:
     loop = asyncio.get_running_loop()
 
-    for signal_name in (
-        signal.SIGINT,
-        signal.SIGTERM,
-    ):
-        with suppress(
-            NotImplementedError,
-            RuntimeError,
-        ):
-            loop.add_signal_handler(
-                signal_name,
-                scanner.request_stop,
-            )
+    for signal_name in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(signal_name, scanner.request_stop)

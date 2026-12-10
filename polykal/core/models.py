@@ -69,6 +69,10 @@ class NormalizedMarket(Base):
     liquidity: Decimal | None = None
     accepting_orders: bool = True
     settled_result: str | None = None
+    # Outcome names when they are not plain Yes/No (e.g. team names).
+    yes_label: str | None = None
+    no_label: str | None = None
+    slug: str | None = None
     fetched_at: datetime
 
     @property
@@ -143,6 +147,8 @@ class MatchDecision(Base):
     reasons: list[str] = Field(default_factory=list)
     evidence: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+    # "same": Kalshi YES == Polymarket YES. "inverted": Kalshi YES == Polymarket NO.
+    polarity: Literal["same", "inverted"] = "same"
 
 
 class LegQuote(Base):
@@ -157,6 +163,14 @@ class LegQuote(Base):
     top_price: Decimal
     levels_used: list[tuple[str, str]] = Field(default_factory=list)
     book_age_s: float
+    best_bid: Decimal | None = None
+    spread: Decimal | None = None
+    available_qty: int = 0
+    slippage: Decimal = Decimal("0")
+    close_time: datetime | None = None
+    title: str | None = None
+    event_id: str | None = None
+    category: str | None = None
 
 
 class OppStatus(str, Enum):
@@ -190,6 +204,14 @@ class Opportunity(Base):
     confidence: Decimal
     max_book_age_s: float
     created_at: datetime
+    polarity: Literal["same", "inverted"] = "same"
+    gross_profit: Decimal = Decimal("0")
+    slippage_cost: Decimal = Decimal("0")
+    available_liquidity: int = 0
+    max_executable_qty: int = 0
+    roi: Decimal = Decimal("0")
+    remaining_exposure: Decimal = Decimal("0")
+    max_spread: Decimal | None = None
 
 
 class FillRecord(Base):
@@ -209,19 +231,28 @@ class OrderResult(Base):
     side: Side
     intent_qty: int
     filled_qty: int
-    status: Literal["filled", "partial", "unfilled", "failed"]
+    status: Literal["filled", "partial", "unfilled", "failed", "rejected"]
     reason: str
     requested_vwap: Decimal
     avg_price: Decimal
     fees: Decimal
     fills: list[FillRecord] = Field(default_factory=list)
+    action: Literal["buy", "sell"] = "buy"
+    purpose: str = "entry"
+    limit_price: Decimal | None = None
+    slippage: Decimal = Decimal("0")
+    leg: Literal["a", "b"] | None = None
+    latency_ms: int = 0
+    created_at: datetime | None = None
 
 
 class TradeResult(Base):
     trade_id: str
     opportunity_id: str
     match_id: str
-    status: Literal["hedged", "partially_hedged", "unhedged", "aborted"]
+    status: Literal[
+        "hedged", "partially_hedged", "unhedged", "aborted", "rejected"
+    ]
     result: str
     legs: list[OrderResult]
     hedged_qty: int
@@ -232,3 +263,8 @@ class TradeResult(Base):
     realized_pnl: Decimal
     audit: dict[str, Any]
     created_at: datetime
+    position_id: str | None = None
+    idempotency_key: str | None = None
+    leg_a_qty: int = 0
+    leg_b_qty: int = 0
+    recovery: list[dict[str, Any]] = Field(default_factory=list)

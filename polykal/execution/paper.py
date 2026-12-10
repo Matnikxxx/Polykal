@@ -1,33 +1,149 @@
+"""Paper execution simulator. It contains no live order path."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import random
+from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
+from typing import Awaitable, Callable
 
+from ..arbitrage.fees import FeeCalculator
 from ..config.settings import Settings
 from ..core.clock import Clock, SystemClock
+from ..core.logging_setup import log_event
 from ..core.models import (
+    BookLevel,
     FillRecord,
     LegQuote,
     Opportunity,
+    OrderBook,
     OrderResult,
+    Side,
     TradeResult,
+    Venue,
 )
 from ..core.money import D
+from ..orderbooks.book import TICK, quote_buy
+
+log = logging.getLogger(__name__)
+
+# (venue, market_id, side) -> current book or None when unavailable.
+BookProvider = Callable[[Venue, str, Side], Awaitable[OrderBook | None]]
+
+
+class DuplicateExecution(Exception):
+    pass
+
+
+@dataclass
+class LegState:
+    """One side of a paper position, in contracts and dollars."""
+
+    leg: str
+    venue: Venue
+    market_id: str
+    side: Side
+    token: str | None = None
+    qty: int = 0
+    cost: Decimal = D(0)  # remaining cost basis incl. fees
+    fees: Decimal = D(0)
+    realized: Decimal = D(0)
+    event_id: str | None = None
+    category: str | None = None
+    close_time: datetime | None = None
+    title: str | None = None
+
+    @property
+    def avg_cost(self) -> Decimal:
+        return self.cost / D(self.qty) if self.qty > 0 else D(0)
+
+    def apply(self, order: OrderResult) -> Decimal:
+        """Apply a fill; returns realized PnL from a sell."""
+        qty = order.filled_qty
+        if qty <= 0:
+            return D(0)
+        notional = order.avg_price * D(qty)
+        self.fees += order.fees
+        if order.action == "buy":
+            self.qty += qty
+            self.cost += notional + order.fees
+            return D(0)
+        if qty > self.qty:
+            raise ValueError("Cannot sell more contracts than held")
+        basis = self.avg_cost * D(qty)
+        pnl = notional - order.fees - basis
+        self.cost -= basis
+        self.qty -= qty
+        self.realized += pnl
+        return pnl
+
+
+@dataclass
+class PositionState:
+    a: LegState
+    b: LegState
+    position_id: str | None = None
+    extra: dict = field(default_factory=dict)
+
+    def leg(self, name: str) -> LegState:
+        return self.a if name == "a" else self.b
+
+    @property
+    def hedged_qty(self) -> int:
+        return min(self.a.qty, self.b.qty)
+
+    @property
+    def unhedged_qty(self) -> int:
+        return abs(self.a.qty - self.b.qty)
+
+    @property
+    def status(self) -> str:
+        if self.a.qty == 0 and self.b.qty == 0:
+            return "closed"
+        if self.unhedged_qty == 0:
+            return "hedged"
+        if self.hedged_qty > 0:
+            return "partially_hedged"
+        return "unhedged"
+
+    @property
+    def realized(self) -> Decimal:
+        return self.a.realized + self.b.realized
+
+
+def leg_state_from_quote(name: str, quote: LegQuote) -> LegState:
+    return LegState(
+        leg=name,
+        venue=quote.venue,
+        market_id=quote.market_id,
+        side=quote.side,
+        token=quote.token,
+        event_id=quote.event_id,
+        category=quote.category,
+        close_time=quote.close_time,
+        title=quote.title,
+    )
 
 
 class PaperExecutor:
-    """Sequential paper-fill simulator. It contains no live order path."""
+    """Simulates IOC limit orders against real order-book snapshots."""
 
     def __init__(
         self,
         settings: Settings,
         clock: Clock | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
         self.clock = clock or SystemClock()
         self.random = random.Random(settings.execution.rng_seed)
+        self.fees = FeeCalculator(settings.fees)
+        self._sleep = sleep or asyncio.sleep
+        self._in_flight: set[str] = set()
+        self._executed: set[str] = set()
 
     def _id(self, prefix: str, value: str) -> str:
         raw = (
@@ -36,233 +152,318 @@ class PaperExecutor:
         ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:24]
 
-    async def _latency(self) -> int:
-        mean = self.settings.execution.latency_ms_mean
-        jitter = self.settings.execution.latency_ms_jitter
-        milliseconds = max(
-            0,
-            int(self.random.gauss(mean, max(1, jitter))),
-        )
-        await asyncio.sleep(milliseconds / 1000)
+    async def latency(self) -> int:
+        cfg = self.settings.execution
+        milliseconds = int(self.random.gauss(cfg.latency_ms_mean, max(1, cfg.latency_ms_jitter)))
+        milliseconds = max(0, min(cfg.latency_ms_max, milliseconds))
+        await self._sleep(milliseconds / 1000)
         return milliseconds
 
-    def _simulate_leg(
+    def _perturb(self, levels: list[BookLevel], buy: bool) -> list[BookLevel]:
+        """Price drift and disappearing liquidity between quote and fill."""
+        cfg = self.settings.execution
+        drift = round(self.random.gauss(0, float(cfg.price_drift_ticks_std)))
+        decay = float(cfg.liquidity_decay_pct)
+        result: list[BookLevel] = []
+        for level in levels:
+            price = level.price + D(drift) * TICK
+            if not (D(0) < price < D(1)):
+                continue
+            size = level.size * D(str(round(1 - decay * self.random.random(), 6)))
+            if size > 0:
+                result.append(BookLevel(price=price, size=size))
+        result.sort(key=lambda lvl: lvl.price, reverse=not buy)
+        return result
+
+    def simulate_order(
         self,
-        leg: LegQuote,
-        approved_qty: int,
-        leg_number: int,
-    ) -> tuple[OrderResult, dict]:
-        order_id = self._id(
-            "paper-order",
-            f"{leg.market_id}|{leg.side.value}|{leg_number}",
+        book: OrderBook | None,
+        *,
+        action: str,
+        qty: int,
+        limit_price: Decimal,
+        purpose: str,
+        leg: str | None,
+        venue: Venue,
+        market_id: str,
+        side: Side,
+        expected_price: Decimal | None = None,
+        event_id: str | None = None,
+        category: str | None = None,
+        latency_ms: int = 0,
+    ) -> OrderResult:
+        """Fill an IOC limit order against a perturbed copy of the book."""
+        now = self.clock.now()
+        order_id = self._id("paper-order", f"{market_id}|{side.value}|{action}|{purpose}")
+        base = dict(
+            order_id=order_id,
+            venue=venue,
+            market_id=market_id,
+            side=side,
+            intent_qty=qty,
+            action=action,
+            purpose=purpose,
+            limit_price=limit_price,
+            leg=leg,
+            latency_ms=latency_ms,
+            created_at=now,
+            requested_vwap=expected_price or limit_price,
         )
 
-        if self.random.random() < float(
-            self.settings.execution.leg_failure_prob
-        ):
-            return (
-                OrderResult(
-                    order_id=order_id,
-                    venue=leg.venue,
-                    market_id=leg.market_id,
-                    side=leg.side,
-                    intent_qty=approved_qty,
-                    filled_qty=0,
-                    status="failed",
-                    reason="Simulated leg failure",
-                    requested_vwap=leg.vwap,
-                    avg_price=D(0),
-                    fees=D(0),
-                    fills=[],
-                ),
-                {
-                    "leg_number": leg_number,
-                    "simulated_failure": True,
-                    "drift_ticks": 0,
-                    "fill_fraction": "0",
-                },
+        def _empty(status: str, reason: str) -> OrderResult:
+            return OrderResult(
+                **base, filled_qty=0, status=status, reason=reason,
+                avg_price=D(0), fees=D(0), fills=[],
             )
 
-        minimum_fraction = float(
-            self.settings.execution.partial_fill_floor_pct
-        )
-        liquidity_multiplier = max(
-            0.0,
-            1.0
-            - float(self.settings.execution.liquidity_decay_pct)
-            * self.random.random(),
+        if qty <= 0:
+            return _empty("unfilled", "Nothing to fill")
+        if self.random.random() < float(self.settings.execution.leg_failure_prob):
+            return _empty("rejected", "Simulated venue rejection")
+        if book is None:
+            return _empty("failed", "Order book unavailable")
+
+        buy = action == "buy"
+        levels = self._perturb(book.asks if buy else book.bids, buy)
+
+        remaining = qty
+        filled = 0
+        notional = D(0)
+        for level in levels:
+            if remaining <= 0:
+                break
+            if (buy and level.price > limit_price) or (not buy and level.price < limit_price):
+                break
+            take = min(remaining, int(level.size))
+            if take <= 0:
+                continue
+            filled += take
+            notional += level.price * D(take)
+            remaining -= take
+
+        if filled == 0:
+            return _empty(
+                "unfilled",
+                "Liquidity disappeared or price moved through the limit",
+            )
+
+        avg = notional / D(filled)
+        fee = self.fees.taker_fee(
+            venue, filled, avg, series=event_id, category=category
+        ).amount
+        reference = expected_price if expected_price is not None else avg
+        slippage = (avg - reference) * D(filled) * (1 if buy else -1)
+        status = "filled" if filled == qty else "partial"
+
+        return OrderResult(
+            **base,
+            filled_qty=filled,
+            status=status,
+            reason=(
+                "Simulated complete fill"
+                if status == "filled"
+                else f"Partial fill: {filled}/{qty} within limit {limit_price}"
+            ),
+            avg_price=avg,
+            fees=fee,
+            fills=[
+                FillRecord(
+                    venue=venue,
+                    market_id=market_id,
+                    side=side,
+                    price=avg,
+                    qty=filled,
+                    fee=fee,
+                    at=now,
+                )
+            ],
+            slippage=slippage,
         )
 
-        fill_fraction = max(
-            minimum_fraction,
-            min(1.0, liquidity_multiplier),
-        )
-
-        filled_qty = min(
-            approved_qty,
-            max(0, int(approved_qty * fill_fraction)),
-        )
-
-        if filled_qty == 0 and approved_qty > 0:
-            filled_qty = 1
-
-        drift_ticks = self.random.gauss(
-            0,
-            float(self.settings.execution.price_drift_ticks_std),
-        )
-        tick = D("0.01")
-        simulated_price = max(
-            D("0.01"),
-            min(
+    def buy_leg(
+        self,
+        state: LegState,
+        book: OrderBook | None,
+        qty: int,
+        purpose: str,
+        latency_ms: int,
+    ) -> OrderResult:
+        if book is not None and book.asks:
+            quote = quote_buy(book, qty)
+            limit = min(
                 D("0.99"),
-                leg.vwap + D(str(drift_ticks)) * tick,
-            ),
-        )
-
-        scaled_fee = (
-            leg.fee * D(filled_qty) / D(leg.qty)
-            if leg.qty > 0
-            else D(0)
-        )
-
-        status = "filled" if filled_qty == approved_qty else "partial"
-
-        fill = FillRecord(
-            venue=leg.venue,
-            market_id=leg.market_id,
-            side=leg.side,
-            price=simulated_price,
-            qty=filled_qty,
-            fee=scaled_fee,
-            at=self.clock.now(),
-        )
-
-        return (
-            OrderResult(
-                order_id=order_id,
-                venue=leg.venue,
-                market_id=leg.market_id,
-                side=leg.side,
-                intent_qty=approved_qty,
-                filled_qty=filled_qty,
-                status=status,
-                reason=(
-                    "Simulated complete fill"
-                    if status == "filled"
-                    else "Simulated partial fill after liquidity decay"
-                ),
-                requested_vwap=leg.vwap,
-                avg_price=simulated_price,
-                fees=scaled_fee,
-                fills=[fill],
-            ),
-            {
-                "leg_number": leg_number,
-                "simulated_failure": False,
-                "drift_ticks": drift_ticks,
-                "fill_fraction": str(fill_fraction),
-            },
+                quote.worst_price
+                + D(self.settings.execution.limit_slippage_ticks) * TICK,
+            )
+            expected = quote.vwap
+        else:
+            limit = D(0)
+            expected = None
+        return self.simulate_order(
+            book,
+            action="buy",
+            qty=qty,
+            limit_price=limit,
+            purpose=purpose,
+            leg=state.leg,
+            venue=state.venue,
+            market_id=state.market_id,
+            side=state.side,
+            expected_price=expected,
+            event_id=state.event_id,
+            category=state.category,
+            latency_ms=latency_ms,
         )
 
     async def execute(
         self,
         opportunity: Opportunity,
         approved_qty: int,
+        books: dict[tuple[Venue, Side], OrderBook],
+        book_provider: BookProvider | None = None,
+        recovery=None,
     ) -> TradeResult:
         if approved_qty <= 0:
             raise ValueError("approved_qty must be positive")
+        key = opportunity.opportunity_id
+        if key in self._executed or opportunity.match_id in self._in_flight:
+            raise DuplicateExecution(f"Opportunity {key} already executed or in flight")
 
-        first_latency = await self._latency()
-        first, first_audit = self._simulate_leg(
-            opportunity.leg_a,
-            approved_qty,
-            1,
+        self._in_flight.add(opportunity.match_id)
+        try:
+            return await self._execute(
+                opportunity, approved_qty, books, book_provider, recovery
+            )
+        finally:
+            self._in_flight.discard(opportunity.match_id)
+            self._executed.add(key)
+
+    async def _book_for(
+        self,
+        state: LegState,
+        books: dict[tuple[Venue, Side], OrderBook],
+        provider: BookProvider | None,
+        refetch: bool,
+    ) -> OrderBook | None:
+        if refetch and provider is not None:
+            try:
+                fresh = await provider(state.venue, state.market_id, state.side)
+                if fresh is not None:
+                    return fresh
+            except Exception as exc:  # live data failure: fall back, logged
+                log.warning("Book refetch failed for %s: %s", state.market_id, exc)
+        return books.get((state.venue, state.side))
+
+    async def _execute(
+        self,
+        opportunity: Opportunity,
+        approved_qty: int,
+        books: dict[tuple[Venue, Side], OrderBook],
+        provider: BookProvider | None,
+        recovery,
+    ) -> TradeResult:
+        cfg = self.settings.execution
+        state = PositionState(
+            a=leg_state_from_quote("a", opportunity.leg_a),
+            b=leg_state_from_quote("b", opportunity.leg_b),
         )
+        orders: list[OrderResult] = []
 
-        second_latency = await self._latency()
-        second, second_audit = self._simulate_leg(
-            opportunity.leg_b,
-            approved_qty,
-            2,
-        )
+        first_latency = await self.latency()
+        first_book = books.get((state.a.venue, state.a.side))
+        first = self.buy_leg(state.a, first_book, approved_qty, "entry", first_latency)
+        state.a.apply(first)
+        orders.append(first)
 
-        hedged_qty = min(first.filled_qty, second.filled_qty)
-        unhedged_qty = abs(first.filled_qty - second.filled_qty)
-
-        first_cost = first.avg_price * D(first.filled_qty)
-        second_cost = second.avg_price * D(second.filled_qty)
-        fees = first.fees + second.fees
-        cash_out = first_cost + second_cost + fees
-
-        expected_price_cost = (
-            opportunity.leg_a.vwap * D(first.filled_qty)
-            + opportunity.leg_b.vwap * D(second.filled_qty)
-        )
-        slippage = (
-            first_cost
-            + second_cost
-            - expected_price_cost
-        )
-
-        recovery_attempts: list[dict] = []
-        recovery_pnl = D(0)
-
-        if unhedged_qty > 0:
-            for attempt in range(
-                1,
-                self.settings.execution.max_unwind_attempts + 1,
-            ):
-                succeeded = self.random.random() >= float(
-                    self.settings.execution.leg_failure_prob
-                )
-
-                recovery_attempts.append(
-                    {
-                        "attempt": attempt,
-                        "succeeded": succeeded,
-                        "unhedged_qty": unhedged_qty,
-                    }
-                )
-
-                if succeeded:
-                    unwind_cost = (
-                        D(unhedged_qty)
-                        * D(
-                            self.settings.execution.unwind_extra_slippage_ticks
-                        )
-                        * D("0.01")
-                    )
-                    recovery_pnl -= unwind_cost
-                    cash_out += unwind_cost
-                    unhedged_qty = 0
-                    break
-
-        if hedged_qty == approved_qty and unhedged_qty == 0:
-            status = "hedged"
-            result = "Both paper legs filled"
-        elif hedged_qty > 0 and unhedged_qty == 0:
-            status = "partially_hedged"
-            result = "Unequal paper fills were recovered"
-        elif hedged_qty > 0:
-            status = "partially_hedged"
-            result = "Partial hedge remains after recovery attempts"
-        elif unhedged_qty > 0:
-            status = "unhedged"
-            result = "One-sided paper exposure remains"
+        if cfg.legs_sequential:
+            second_qty = first.filled_qty
         else:
-            status = "aborted"
-            result = "Neither paper leg filled"
+            second_qty = approved_qty
 
-        theoretical_payout = D(hedged_qty)
-        realized_pnl = (
-            theoretical_payout
-            - cash_out
-            + recovery_pnl
+        if second_qty > 0:
+            second_latency = await self.latency()
+            second_book = await self._book_for(
+                state.b, books, provider, cfg.refetch_second_leg_book
+            )
+            second = self.buy_leg(
+                state.b, second_book, second_qty, "entry", second_latency
+            )
+        else:
+            second = self.simulate_order(
+                None, action="buy", qty=0, limit_price=D(0), purpose="entry",
+                leg="b", venue=state.b.venue, market_id=state.b.market_id,
+                side=state.b.side,
+            )
+            second.reason = "Not sent: first leg did not fill"
+        state.b.apply(second)
+        orders.append(second)
+
+        entry_a, entry_b = state.a.qty, state.b.qty
+        recovery_steps: list[dict] = []
+
+        if state.unhedged_qty > 0:
+            log_event(
+                log, logging.WARNING,
+                f"Leg imbalance detected: a={entry_a} b={entry_b}",
+                component="execution",
+                opportunity_id=opportunity.opportunity_id,
+                imbalance=state.unhedged_qty,
+            )
+            if recovery is not None:
+
+                async def _recovery_books(venue, market_id, side):
+                    leg = state.a if state.a.market_id == market_id else state.b
+                    return await self._book_for(leg, books, provider, True)
+
+                steps = await recovery.recover(state, _recovery_books, force=False)
+                for step in steps:
+                    if step.order is not None:
+                        orders.append(step.order)
+                    recovery_steps.append(step.as_dict())
+
+        fees = sum((o.fees for o in orders), D(0))
+        slippage = sum((o.slippage for o in orders), D(0))
+        cash_out = sum(
+            (
+                (o.avg_price * D(o.filled_qty) + o.fees)
+                if o.action == "buy"
+                else -(o.avg_price * D(o.filled_qty) - o.fees)
+            )
+            for o in orders
         )
 
-        trade_id = self._id(
-            "paper-trade",
-            opportunity.opportunity_id,
+        hedged, unhedged = state.hedged_qty, state.unhedged_qty
+        if entry_a == 0 and entry_b == 0:
+            status = "rejected" if first.status == "rejected" else "aborted"
+            result = f"No exposure: first leg {first.status} ({first.reason})"
+        elif hedged == approved_qty and unhedged == 0 and entry_a == entry_b:
+            status, result = "hedged", "Both paper legs filled in full"
+        elif unhedged == 0 and hedged > 0:
+            status = "partially_hedged" if hedged < approved_qty else "hedged"
+            result = (
+                f"Imbalance resolved by recovery; hedged {hedged}/{approved_qty}"
+                if recovery_steps
+                else f"Both legs partially filled; hedged {hedged}/{approved_qty}"
+            )
+        elif unhedged == 0:
+            status, result = "aborted", "Exposure fully unwound by recovery"
+        elif hedged > 0:
+            status = "partially_hedged"
+            result = f"{unhedged} contracts remain unhedged after recovery"
+        else:
+            status = "unhedged"
+            result = f"One-sided exposure of {unhedged} contracts remains"
+
+        trade_id = self._id("paper-trade", opportunity.opportunity_id)
+        log_event(
+            log, logging.INFO,
+            f"Paper trade {trade_id}: {status} hedged={hedged} unhedged={unhedged}",
+            component="execution",
+            trade_id=trade_id,
+            opportunity_id=opportunity.opportunity_id,
+            status=status,
+            fees=str(fees),
+            slippage=str(slippage),
         )
 
         return TradeResult(
@@ -271,21 +472,24 @@ class PaperExecutor:
             match_id=opportunity.match_id,
             status=status,
             result=result,
-            legs=[first, second],
-            hedged_qty=hedged_qty,
-            unhedged_qty=unhedged_qty,
+            legs=orders,
+            hedged_qty=hedged,
+            unhedged_qty=unhedged,
             cash_out=cash_out,
             fees=fees,
             slippage=slippage,
-            realized_pnl=realized_pnl,
+            realized_pnl=state.realized,
             audit={
                 "paper_only": True,
                 "approved_qty": approved_qty,
-                "first_leg_latency_ms": first_latency,
-                "second_leg_latency_ms": second_latency,
-                "first_leg": first_audit,
-                "second_leg": second_audit,
-                "recovery_attempts": recovery_attempts,
+                "entry_filled": {"a": entry_a, "b": entry_b},
+                "legs_sequential": cfg.legs_sequential,
+                "first_leg_latency_ms": first.latency_ms,
+                "second_leg_latency_ms": second.latency_ms,
             },
             created_at=self.clock.now(),
+            idempotency_key=opportunity.opportunity_id,
+            leg_a_qty=state.a.qty,
+            leg_b_qty=state.b.qty,
+            recovery=recovery_steps,
         )
