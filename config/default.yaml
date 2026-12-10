@@ -122,3 +122,10 @@ universe:
   include_pre_event: true
   max_time_to_expiry_hours: 240      # discovery window for both venues
   exclude_title_keywords: []
+  include_sports: true               # sports game markets (moneyline) on both venues
+
+sports:
+  # Auto-approved when league, both teams and game date match on both venues.
+  # NFL is left out: ties are possible and venues may settle a tie differently.
+  auto_approve_leagues: [NBA, NHL, MLB]
+  trust_official_results: true       # league result decides both venues; source URLs may differ

@@ -84,9 +84,11 @@ class PolymarketConnector(MarketDataConnector):
         self,
         config: PolyConnCfg,
         window_hours: int = WINDOW_HOURS,
+        include_sports: bool = True,
     ) -> None:
         self.config = config
         self.window_hours = window_hours
+        self.include_sports = include_sports
         self.gamma = ReadOnlyHttpClient(
             venue="polymarket-gamma",
             base_url=config.gamma_url,
@@ -120,6 +122,21 @@ class PolymarketConnector(MarketDataConnector):
             category = events[0].get("category")
 
         end_ts = parse_ts(raw.get("endDate"))
+        yes_token = _find_token(outcomes, token_ids, "yes")
+        no_token = _find_token(outcomes, token_ids, "no")
+        yes_label = no_label = None
+        labels = [str(o).strip() for o in outcomes]
+        if (
+            self.include_sports
+            and yes_token is None
+            and len(labels) == 2
+            and len(token_ids) == 2
+            and labels[0].casefold() != labels[1].casefold()
+        ):
+            # Named outcomes (e.g. two teams): first outcome is treated as YES.
+            # Only the sports matcher may pair these; see matcher.compare.
+            yes_token, no_token = str(token_ids[0]), str(token_ids[1])
+            yes_label, no_label = labels
 
         return NormalizedMarket(
             venue=self.venue,
@@ -134,8 +151,11 @@ class PolymarketConnector(MarketDataConnector):
             category=category,
             status=status,
             outcomes=[str(o) for o in outcomes] or ["YES", "NO"],
-            yes_token=_find_token(outcomes, token_ids, "yes"),
-            no_token=_find_token(outcomes, token_ids, "no"),
+            yes_token=yes_token,
+            no_token=no_token,
+            yes_label=yes_label,
+            no_label=no_label,
+            slug=raw.get("slug") or None,
             open_time=parse_ts(raw.get("startDate")),
             close_time=end_ts,
             expiration_time=end_ts,
@@ -282,9 +302,15 @@ class PolymarketConnector(MarketDataConnector):
             outcomes = [str(o).strip().lower() for o in _decode_list(raw.get("outcomes"))]
             prices = [D(p) for p in _decode_list(raw.get("outcomePrices"))]
             yes_label = next((o for o in ("yes", "up") if o in outcomes), None)
-            if len(outcomes) != len(prices) or yes_label is None:
+            if len(outcomes) != len(prices):
                 return None
-            yes_price = prices[outcomes.index(yes_label)]
+            if yes_label is not None:
+                yes_index = outcomes.index(yes_label)
+            elif len(outcomes) == 2 and outcomes[0] != outcomes[1]:
+                yes_index = 0  # named outcomes: first outcome is YES (see _normalise_market)
+            else:
+                return None
+            yes_price = prices[yes_index]
             if yes_price == D(1):
                 return "YES"
             if yes_price == D(0):

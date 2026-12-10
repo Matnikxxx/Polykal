@@ -56,9 +56,14 @@ class Scanner:
 
         if connectors is None:
             window = settings.universe.max_time_to_expiry_hours
+            sports = settings.universe.include_sports
             connectors = [
-                KalshiConnector(settings.connectors.kalshi, window_hours=window),
-                PolymarketConnector(settings.connectors.polymarket, window_hours=window),
+                KalshiConnector(
+                    settings.connectors.kalshi, window_hours=window, include_sports=sports
+                ),
+                PolymarketConnector(
+                    settings.connectors.polymarket, window_hours=window, include_sports=sports
+                ),
             ]
         self.connectors = connectors
         self.by_venue = {c.venue: c for c in connectors}
@@ -69,7 +74,7 @@ class Scanner:
         self.repository = Repository(self.database, settings.capital.starting_capital)
 
         self.discovery = DiscoveryService(settings, self.connectors, self.clock)
-        self.matcher = MarketMatcher(settings.matching, self.clock)
+        self.matcher = MarketMatcher(settings.matching, self.clock, settings.sports)
         self.arbitrage = ArbitrageEngine(settings, self.clock)
         self.risk = RiskEngine(settings, self.repository, self.clock)
         self.executor = PaperExecutor(settings, self.clock, sleep=sleep)

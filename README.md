@@ -17,8 +17,9 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    auto-approved only when numeric terms, years, direction, expiry (≤60 s), strike and
    resolution source all agree. Opposite wording (above vs below) is flagged as an
    *inverted* pair and sent to review. Short-duration crypto up/down markets match
-   structurally (same asset, same window length, same close). Ambiguous pairs (one market
-   matching two) go to review. Every decision stores its reasons.
+   structurally (same asset, same window length, same close). Sports game winner markets
+   match by league, both teams and game date (see *Sports* below). Ambiguous pairs (one
+   market matching two) go to review. Every decision stores its reasons.
 4. **Pricing.** For each approved pair both directions are priced (YES Poly + NO Kalshi,
    YES Kalshi + NO Poly; YES+YES / NO+NO for inverted pairs) by walking real order-book
    depth with a liquidity haircut. The quantity chosen is the one with the highest net
@@ -44,7 +45,10 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
 2. Open **Actions → PolyKal Paper Session → Run workflow**.
 3. Set the inputs (defaults in brackets) and press **Run workflow**:
    - `session_minutes` [30], 1–330
-   - `scan_interval_seconds` [60], minimum 15
+   - `scan_interval_seconds` [60], minimum 2: how often approved pairs are re-priced
+   - `discovery_interval_seconds` [300]: how often all markets are re-downloaded and
+     re-matched; price scans in between reuse the last match list
+   - `collect_samples` [false]: save real sports market samples (see *Sports*)
    - `min_net_edge_pct` [0.01]
    - `max_capital_per_opportunity` [50]
    - `recovery_policy` [auto]: auto | complete | reduce | wait
@@ -61,6 +65,33 @@ built-in `GITHUB_TOKEN` (`actions: read` permission is already declared).
 
 Only one session runs at a time (`concurrency` with `cancel-in-progress: false`). A second
 run waits in the queue and starts from the first run's saved state.
+
+## Speed
+
+Discovery (downloading every market and matching) is slow, so it runs only every
+`discovery_interval_seconds`. Between discoveries each scan re-prices the cached approved
+pairs concurrently, with one Kalshi request per market for both sides. Expired pairs drop
+out of the cache. Pre-game and live (in-play) markets are both scanned; set
+`universe.include_live_events: false` to skip events that have started.
+
+## Sports
+
+Game winner (moneyline) markets for NBA, NFL, MLB and NHL are matched when both venues
+name the same league, the same two teams and the same game date (US Eastern time).
+- Kalshi: league and date from the `KX<LEAGUE>GAME-<YYMMMDD>` ticker, teams from the
+  title, the YES team from `yes_sub_title` (or the ticker suffix).
+- Polymarket: two named outcomes (e.g. `Lakers` / `Celtics`); the first outcome is treated
+  as YES. League and date come from the slug, else from the close time.
+- If both venues' YES team is the same the pair is *same* polarity, otherwise *inverted*.
+- NBA, NHL and MLB are auto-approved (`sports.auto_approve_leagues`). NFL goes to review:
+  a tie can settle differently per venue. Doubleheaders and two candidates for one game
+  also go to review.
+- Turn sports off with `universe.include_sports: false`.
+
+The venue payload formats above were written from public documentation and could not be
+checked against live data while building. Run the workflow once with
+`collect_samples: true`: `reports/samples/summary.json` in the report artifact shows how
+many sports markets were parsed and paired, with examples of any that were not.
 
 ## Reviewing matches
 
@@ -112,7 +143,8 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
   different price sources (e.g. CF Benchmarks vs Chainlink), so they are rejected until
   you add a source equivalence.
 - **Settlement** relies on each venue's public market result; if one venue never reports,
-  the position stays open as awaiting settlement.
+  the position stays open as awaiting settlement. A voided or postponed game that one
+  venue settles 50/50 also stays open until you resolve it by hand.
 - **Paper fills are simulated** from public books; real queue position, hidden liquidity
   and other traders are approximated, not observed.
 - **State storage.** The account is a SQLite file kept as the `polykal-state` artifact

@@ -94,10 +94,20 @@ async def test_polymarket_keyset_pagination_and_up_down_tokens():
 
     conn.gamma.get_json = fake
     markets = await _collect(conn)
-    assert [m.market_id for m in markets] == ["0x1", "0x2"]
+    assert [m.market_id for m in markets] == ["0x1", "0x2", "0x3"]
     assert markets[1].yes_token == "t2a" and markets[1].no_token == "t2b"
-    assert conn.last_stats["no_tokens"] == 1
+    named = markets[2]
+    assert (named.yes_token, named.no_token) == ("t3a", "t3b")
+    assert (named.yes_label, named.no_label) == ("Lakers", "Celtics")
     assert conn.last_stats["complete"]
+    await conn.close()
+
+    # Without sports, named-outcome markets have no YES/NO token and are skipped.
+    conn = PolymarketConnector(PolyConnCfg(max_pages=5), include_sports=False)
+    conn.gamma.get_json = fake
+    markets = await _collect(conn)
+    assert [m.market_id for m in markets] == ["0x1", "0x2"]
+    assert conn.last_stats["no_tokens"] == 1
     await conn.close()
 
 
@@ -170,3 +180,22 @@ async def test_crypto_can_be_disabled(tmp_path, clock):
     ])
     result = await DiscoveryService(settings, [kalshi], clock).discover()
     assert [m.market_id for m in result.by_venue[Venue.KALSHI]] == ["fed"]
+
+
+async def test_polymarket_result_for_named_and_yes_no_outcomes():
+    conn = PolymarketConnector(PolyConnCfg())
+    rows = {
+        "0xg": {"outcomes": ["Lakers", "Celtics"], "outcomePrices": ["0", "1"]},
+        "0xy": {"outcomes": ["No", "Yes"], "outcomePrices": ["0", "1"]},
+        "0xv": {"outcomes": ["Lakers", "Celtics"], "outcomePrices": ["0.5", "0.5"]},
+    }
+
+    async def fake(path, params=None):
+        cid = params["condition_ids"]
+        return [{"conditionId": cid, "closed": True, **rows[cid]}]
+
+    conn.gamma.get_json = fake
+    assert await conn.get_market_result("0xg") == "NO"  # first outcome (YES) lost
+    assert await conn.get_market_result("0xy") == "YES"
+    assert await conn.get_market_result("0xv") is None  # void/50-50 stays unsettled
+    await conn.close()
