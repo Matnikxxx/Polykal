@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from ..core.models import BookLevel, OrderBook
 from ..core.money import D
+
+TICK = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,13 @@ class DepthQuote:
     @property
     def complete(self) -> bool:
         return self.filled_qty >= D(self.requested_qty)
+
+    @property
+    def slippage(self) -> Decimal:
+        """Cost above the top-of-book price caused by walking the depth."""
+        if self.filled_qty <= 0:
+            return D(0)
+        return self.gross_cost - self.top_price * self.filled_qty
 
 
 def normalise_book(book: OrderBook, depth_levels: int = 20) -> OrderBook:
@@ -42,12 +52,36 @@ def normalise_book(book: OrderBook, depth_levels: int = 20) -> OrderBook:
     return book
 
 
-def quote_buy(
+def validate_book(
     book: OrderBook,
+    now: datetime,
+    max_age_seconds: float,
+) -> str | None:
+    """Return a rejection reason, or None when the book is usable."""
+    if not book.asks:
+        return "No asks available"
+    if any(not (D(0) < lvl.price < D(1)) for lvl in book.asks):
+        return "Ask price outside (0, 1)"
+    if book.best_bid and book.best_bid.price >= book.best_ask.price:
+        return "Crossed or locked book"
+    age = book.age_seconds(now)
+    if age > max_age_seconds:
+        return f"Stale book ({age:.1f}s old)"
+    if book.source_ts and book.source_ts > now and (
+        (book.source_ts - now).total_seconds() > 30
+    ):
+        return "Book timestamp is in the future"
+    return None
+
+
+def _walk(
+    levels: list[BookLevel],
     qty: int,
     *,
-    extra_ticks: int = 0,
-    tick_size: Decimal = Decimal("0.01"),
+    extra_ticks: int,
+    tick_size: Decimal,
+    available_fraction: Decimal,
+    sign: int,
 ) -> DepthQuote:
     if qty <= 0:
         raise ValueError("qty must be positive")
@@ -59,18 +93,19 @@ def quote_buy(
     worst_price = D(0)
     levels_used: list[tuple[str, str]] = []
 
-    for index, level in enumerate(book.asks):
+    for level in levels:
         if remaining <= 0:
             break
 
-        price = min(D(1), level.price + D(extra_ticks) * tick_size)
-        available = max(D(0), level.size)
+        price = level.price + sign * D(extra_ticks) * tick_size
+        price = max(D(0), min(D(1), price))
+        available = max(D(0), level.size * available_fraction)
         take = min(remaining, available)
 
         if take <= 0:
             continue
 
-        if index == 0:
+        if not levels_used:
             top_price = price
 
         filled += take
@@ -92,17 +127,81 @@ def quote_buy(
     )
 
 
+def quote_buy(
+    book: OrderBook,
+    qty: int,
+    *,
+    extra_ticks: int = 0,
+    tick_size: Decimal = TICK,
+    available_fraction: Decimal = D(1),
+) -> DepthQuote:
+    """Walk the asks. gross_cost is what buying qty contracts would cost."""
+    return _walk(
+        book.asks,
+        qty,
+        extra_ticks=extra_ticks,
+        tick_size=tick_size,
+        available_fraction=available_fraction,
+        sign=1,
+    )
+
+
+def quote_sell(
+    book: OrderBook,
+    qty: int,
+    *,
+    extra_ticks: int = 0,
+    tick_size: Decimal = TICK,
+    available_fraction: Decimal = D(1),
+) -> DepthQuote:
+    """Walk the bids. gross_cost is the proceeds of selling qty contracts."""
+    return _walk(
+        book.bids,
+        qty,
+        extra_ticks=extra_ticks,
+        tick_size=tick_size,
+        available_fraction=available_fraction,
+        sign=-1,
+    )
+
+
+def available_quantity(
+    book: OrderBook,
+    available_fraction: Decimal = D(1),
+) -> int:
+    return int(sum((lvl.size * available_fraction for lvl in book.asks), D(0)))
+
+
 def executable_quantity(
     first: OrderBook,
     second: OrderBook,
     maximum: int,
+    available_fraction: Decimal = D(1),
 ) -> int:
     if maximum <= 0:
         return 0
 
-    first_depth = int(first.ask_depth())
-    second_depth = int(second.ask_depth())
-    return max(0, min(first_depth, second_depth, maximum))
+    return max(
+        0,
+        min(
+            available_quantity(first, available_fraction),
+            available_quantity(second, available_fraction),
+            maximum,
+        ),
+    )
+
+
+def depth_breakpoints(
+    book: OrderBook,
+    available_fraction: Decimal = D(1),
+) -> list[int]:
+    """Cumulative executable sizes at each ask level (candidate quantities)."""
+    total = D(0)
+    points: list[int] = []
+    for level in book.asks:
+        total += level.size * available_fraction
+        points.append(int(total))
+    return points
 
 
 def apply_liquidity_decay(

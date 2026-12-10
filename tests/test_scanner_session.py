@@ -1,0 +1,173 @@
+import asyncio
+import json
+import os
+import signal
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+import yaml
+
+from polykal.core.models import Side, Venue
+from polykal.reporting import build_report, step_summary_markdown
+from polykal.scanner import Scanner
+from polykal.session import run_session, validate_session_inputs
+
+from tests.conftest import FakeConnector, book, make_settings, market, no_sleep, standard_books
+
+TITLE = "Will Bitcoin be above $100,000 on December 31, 2026?"
+
+
+def _connectors(kalshi_no=None, results=None):
+    books = {(m, s): b for (v, s), b in standard_books().items()
+             for m in [("K" if v is Venue.KALSHI else "P")]}
+    if kalshi_no is not None:
+        books[("K", Side.NO)] = kalshi_no
+    kalshi = FakeConnector(Venue.KALSHI, [market(Venue.KALSHI, "K", TITLE)], books, results)
+    poly = FakeConnector(Venue.POLYMARKET, [market(Venue.POLYMARKET, "P", TITLE)], books, results)
+    return [kalshi, poly]
+
+
+def _scanner(tmp_path, clock, connectors, **overrides):
+    settings = make_settings(tmp_path, **overrides)
+    return Scanner(settings, connectors=connectors, session_id="s-test", clock=clock, sleep=no_sleep)
+
+
+def _q(scanner, sql):
+    return [dict(r) for r in scanner.repository.db.query_all(sql)]
+
+
+async def test_full_scan_discovers_matches_prices_and_executes(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors())
+    result = await scanner.scan_once()
+    assert result["status"] == "complete"
+    assert result["approved"] == 1 and result["executed"] == 1
+    scan = _q(scanner, "SELECT * FROM scans")[0]
+    assert scan["complete"] == 1 and scan["kalshi_count"] == 1
+    stats = json.loads(scan["discovery_json"])
+    assert stats["kalshi"]["retrieved"] == 1 and stats["matching"]["approved"] == 1
+    trade = _q(scanner, "SELECT * FROM trades")[0]
+    assert trade["status"] == "hedged" and trade["session_id"] == "s-test"
+    assert len(_q(scanner, "SELECT * FROM equity_snapshots")) == 1
+    assert scanner.repository.get_kv("last_successful_scan")
+
+    # Same pair is not executed twice while the position is open.
+    again = await scanner.scan_once()
+    assert again["executed"] == 0
+    assert len(_q(scanner, "SELECT * FROM trades")) == 1
+
+
+async def test_incomplete_discovery_marks_scan_partial(tmp_path, clock):
+    connectors = _connectors()
+    connectors[1].complete = False
+    scanner = _scanner(tmp_path, clock, connectors)
+    result = await scanner.scan_once()
+    assert result["status"] == "partial"
+    assert _q(scanner, "SELECT complete FROM scans")[0]["complete"] == 0
+
+
+async def test_unhedged_position_recovered_after_timeout(tmp_path, clock):
+    eval_book = book(Venue.KALSHI, "K", Side.NO, [("0.50", 100)], bids=[("0.45", 500)])
+    empty = book(Venue.KALSHI, "K", Side.NO, [], bids=[])
+    scanner = _scanner(
+        tmp_path, clock, _connectors(kalshi_no=[eval_book, empty]),
+        recovery={"policy": "wait"},
+    )
+    await scanner.scan_once()
+    pos = _q(scanner, "SELECT * FROM positions")[0]
+    assert pos["status"] == "unhedged" and pos["recovery_deadline"]
+
+    # Before the deadline: wait policy only completes when liquidity is there.
+    clock.advance(60)
+    await scanner.scan_once()
+    assert _q(scanner, "SELECT status FROM positions")[0]["status"] == "unhedged"
+
+    clock.advance(400)  # past recovery_timeout_seconds (300)
+    await scanner.scan_once()
+    pos = _q(scanner, "SELECT * FROM positions")[0]
+    assert pos["status"] == "closed"
+    assert Decimal(pos["realized_pnl"]) < 0
+    actions = [r["action"] for r in _q(scanner, "SELECT action FROM recovery_actions")]
+    assert "reduce" in actions
+    cx = scanner.repository.db.connect()
+    from polykal.portfolio.metrics import compute_metrics
+
+    assert compute_metrics(cx)["ledger_consistent"]
+    cx.close()
+
+
+async def test_settlement_after_expiry(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors(results={"K": "YES", "P": "YES"}))
+    await scanner.scan_once()
+    clock.advance(3 * 3600)  # markets closed 2h after NOW
+    await scanner.scan_once()
+    pos = _q(scanner, "SELECT * FROM positions")[0]
+    assert pos["status"] == "closed"
+    trade = _q(scanner, "SELECT * FROM trades")[0]
+    assert Decimal(pos["realized_pnl"]) == Decimal(trade["hedged_qty"]) - Decimal(trade["cash_out"])
+
+
+def test_session_input_validation():
+    validate_session_inputs(30, 60)
+    with pytest.raises(ValueError):
+        validate_session_inputs(0, 60)
+    with pytest.raises(ValueError):
+        validate_session_inputs(30, 5)
+
+
+async def test_session_cancel_signal_saves_state(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors())
+    scanner.repository.start_session("old", None, 30, 60, Decimal("1000"), {})
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.3, os.kill, os.getpid(), signal.SIGINT)
+    outcome = await run_session(
+        scanner.settings, 1, 15, run_id="42", session_id="s-test", scanner=scanner,
+    )
+    assert outcome.status == "cancelled" and "SIGINT" in outcome.reason
+    assert outcome.scans >= 1
+    sessions = {r["session_id"]: r for r in _q(scanner, "SELECT * FROM sessions")}
+    assert sessions["s-test"]["status"] == "cancelled"
+    assert sessions["s-test"]["end_equity"]
+    assert sessions["old"]["status"] == "interrupted"
+    assert scanner.repository.get_kv("bot_status") == "stopped"
+
+
+async def test_stop_during_slow_scan_cancels_after_grace(tmp_path, clock):
+    class Slow(FakeConnector):
+        async def list_markets(self):
+            await asyncio.sleep(30)
+            yield market(Venue.KALSHI, "K", TITLE)
+
+    scanner = _scanner(
+        tmp_path, clock, [Slow(Venue.KALSHI), FakeConnector(Venue.POLYMARKET)],
+        runtime={"stop_grace_seconds": 0.1},
+    )
+    asyncio.get_running_loop().call_later(0.2, scanner.request_stop)
+    reason = await asyncio.wait_for(scanner.run(), timeout=5)
+    assert reason == "stop_requested"
+    assert _q(scanner, "SELECT status FROM scans")[0]["status"] == "cancelled"
+
+
+async def test_report_contains_all_sections(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors())
+    await scanner.scan_once()
+    out = tmp_path / "reports"
+    summary = build_report(
+        tmp_path / "test.db", out, run_id="1", risk_limits={"max_spread": "0.1"}
+    )
+    page = (out / "index.html").read_text()
+    for text in (
+        "PAPER TRADING ONLY", "Bot status", "Last successful scan", "Kalshi markets",
+        "Best opportunities", "Unhedged", "Recovery actions", "Orders", "Provider health",
+        "Realized PnL", "Unrealized PnL", "Fees / slippage", "max_spread",
+    ):
+        assert text in page, text
+    assert summary["metrics"]["executed_trades"] == 1
+    assert json.loads((out / "summary.json").read_text())["paper_only"] is True
+    assert yaml.safe_load((out / "review_queue.yaml").read_text()) == {"mappings": []}
+    assert (out / "orders.csv").read_text().count("\n") == 3
+    assert "equity" in step_summary_markdown(summary)
+
+
+def test_report_without_database(tmp_path):
+    assert build_report(tmp_path / "none.db", tmp_path / "r") == {"error": "no database"}

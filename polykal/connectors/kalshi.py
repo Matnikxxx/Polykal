@@ -10,6 +10,7 @@ from ..core.clock import parse_ts
 from ..core.models import (
     BookLevel, MarketStatus, NormalizedMarket, OrderBook, Side, StrikeType, Venue,
 )
+from ..core.errors import ConnectorError
 from ..core.money import D
 from .base import MarketDataConnector
 from .http import ReadOnlyHttpClient
@@ -72,8 +73,14 @@ def _optional_decimal(value: Any) -> Decimal | None:
 class KalshiConnector(MarketDataConnector):
     venue = Venue.KALSHI
 
-    def __init__(self, config: KalshiConnCfg) -> None:
+    def __init__(
+        self,
+        config: KalshiConnCfg,
+        window_hours: int = WINDOW_HOURS,
+    ) -> None:
         self.config = config
+        self.window_hours = window_hours
+        self.last_stats: dict[str, Any] = {}
         self.http = ReadOnlyHttpClient(
             venue=self.venue.value,
             base_url=config.base_url,
@@ -116,36 +123,62 @@ class KalshiConnector(MarketDataConnector):
 
     async def list_markets(self) -> AsyncIterator[NormalizedMarket]:
         cursor: str | None = None
+        stats: dict[str, Any] = {
+            "pages": 0, "raw": 0, "yielded": 0, "excluded_sports": 0,
+            "invalid": 0, "complete": False, "truncated": False,
+        }
+        self.last_stats = stats
 
-        for _ in range(self.config.max_pages):
+        for page in range(self.config.max_pages):
             now_ts = int(datetime.now(timezone.utc).timestamp())
             params: dict[str, Any] = {
                 "limit": self.config.page_limit,
                 "status": "open",
                 "min_close_ts": now_ts,
-                "max_close_ts": now_ts + WINDOW_HOURS * 3600,
+                "max_close_ts": now_ts + self.window_hours * 3600,
                 "mve_filter": "exclude",
             }
             if cursor:
                 params["cursor"] = cursor
 
             data = await self.http.get_json("/markets", params=params)
-            markets = data.get("markets", []) if isinstance(data, dict) else []
+            if not isinstance(data, dict) or not isinstance(
+                data.get("markets", []), list
+            ):
+                raise ConnectorError(self.venue.value, "Unexpected /markets payload")
+            markets = data.get("markets") or []
+            stats["pages"] += 1
 
             for raw in markets:
+                stats["raw"] += 1
                 if not isinstance(raw, dict):
+                    stats["invalid"] += 1
                     continue
                 market = self._normalise_market(raw)
                 if not market.market_id:
+                    stats["invalid"] += 1
                     continue
                 if _is_sports_series(market.market_id):
+                    stats["excluded_sports"] += 1
                     continue
+                stats["yielded"] += 1
                 yield market
 
-            next_cursor = data.get("cursor") if isinstance(data, dict) else None
-            if not next_cursor or next_cursor == cursor:
+            next_cursor = data.get("cursor")
+            if not next_cursor:
+                stats["complete"] = True
                 break
+            if next_cursor == cursor:
+                raise ConnectorError(
+                    self.venue.value, "Pagination cursor did not advance"
+                )
             cursor = str(next_cursor)
+        else:
+            stats["truncated"] = True
+            log.warning(
+                "Kalshi discovery stopped at max_pages=%d; more markets exist",
+                self.config.max_pages,
+            )
 
     @staticmethod
     def _parse_levels(raw_levels: Any) -> list[BookLevel]:
@@ -207,6 +240,16 @@ class KalshiConnector(MarketDataConnector):
             venue=self.venue, market_id=market.market_id, side=side,
             bids=no_bids, asks=asks, source_ts=None, fetched_at=now,
         )
+
+    async def get_market_result(self, market_id: str) -> str | None:
+        """Settled outcome 'YES'/'NO', or None while unresolved."""
+        data = await self.http.get_json(f"/markets/{market_id}")
+        raw = data.get("market", data) if isinstance(data, dict) else {}
+        status = str(raw.get("status") or "").lower()
+        result = str(raw.get("result") or "").lower()
+        if status in {"settled", "finalized", "determined"} and result in {"yes", "no"}:
+            return result.upper()
+        return None
 
     async def close(self) -> None:
         await self.http.close()

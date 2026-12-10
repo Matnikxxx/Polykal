@@ -1,0 +1,141 @@
+from datetime import timedelta
+from decimal import Decimal
+
+from polykal.arbitrage.engine import ArbitrageEngine, direction_legs
+from polykal.arbitrage.fees import FeeCalculator
+from polykal.core.models import MatchDecision, MatchStatus, OppStatus, Side, Venue
+
+from tests.conftest import NOW, book, make_settings, market
+
+
+def _match(polarity="same", status=MatchStatus.APPROVED):
+    return MatchDecision(
+        match_id="m1", kalshi_market_id="K", polymarket_market_id="P",
+        status=status, confidence=Decimal("0.95"), method="test",
+        created_at=NOW, polarity=polarity,
+    )
+
+
+def _books(py="0.40", kn="0.50", ky="0.62", pn="0.61", size=100):
+    return {
+        (Venue.POLYMARKET, Side.YES): book(Venue.POLYMARKET, "P", Side.YES, [(py, size)], bids=[("0.30", 50)]),
+        (Venue.KALSHI, Side.NO): book(Venue.KALSHI, "K", Side.NO, [(kn, size)], bids=[("0.45", 50)]),
+        (Venue.KALSHI, Side.YES): book(Venue.KALSHI, "K", Side.YES, [(ky, size)], bids=[("0.40", 50)]),
+        (Venue.POLYMARKET, Side.NO): book(Venue.POLYMARKET, "P", Side.NO, [(pn, size)], bids=[("0.50", 50)]),
+    }
+
+
+def _engine(tmp_path, clock, **kw):
+    return ArbitrageEngine(make_settings(tmp_path, **kw), clock)
+
+
+def test_kalshi_fee_formula_rounds_up_to_cent(settings):
+    fees = FeeCalculator(settings.fees)
+    # 0.07 * 100 * 0.5 * 0.5 = 1.75
+    assert fees.kalshi_taker_fee(100, Decimal("0.5")).amount == Decimal("1.75")
+    # 0.07 * 3 * 0.3 * 0.7 = 0.0441 -> 0.05
+    assert fees.kalshi_taker_fee(3, Decimal("0.3")).amount == Decimal("0.05")
+
+
+def test_polymarket_unverified_fee_policies(tmp_path):
+    reject = FeeCalculator(make_settings(tmp_path).fees)
+    est = reject.polymarket_taker_fee(100, Decimal("0.5"), "Politics")
+    assert not est.reliable
+    bound = FeeCalculator(
+        make_settings(tmp_path, fees={"polymarket": {"unverified_fee_policy": "upper_bound"}}).fees
+    )
+    est = bound.polymarket_taker_fee(100, Decimal("0.5"), "Politics")
+    assert est.reliable and est.bounded
+    assert est.amount == Decimal("0.10") * 100 * Decimal("0.25")
+
+
+def test_both_directions_evaluated_with_full_costs(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    opps = {o.direction: o for o in engine.evaluate(_match(), k, p, _books())}
+    assert set(opps) == {"A", "B"}
+
+    a = opps["A"]
+    assert a.leg_a.venue is Venue.POLYMARKET and a.leg_a.side is Side.YES
+    assert a.leg_b.venue is Venue.KALSHI and a.leg_b.side is Side.NO
+    assert a.qty == 100
+    assert a.combined_cost == Decimal("90.00")
+    assert a.fees_total == Decimal("1.75")
+    assert a.slippage_allowance == Decimal("2.00")
+    assert a.capital_required == Decimal("93.75")
+    assert a.net_profit == Decimal("6.25")
+    assert a.gross_profit == Decimal("10.00")
+    assert a.roi == a.net_edge_pct == Decimal("6.25") / Decimal("93.75")
+    assert a.status is OppStatus.EXECUTABLE and a.qualified
+
+    b = opps["B"]
+    assert b.net_profit < 0
+    assert not b.qualified and b.status is OppStatus.REJECTED
+    assert any("below" in r for r in b.reasons)
+
+
+def test_quantity_stops_where_depth_becomes_unprofitable(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books()
+    books[(Venue.POLYMARKET, Side.YES)] = book(
+        Venue.POLYMARKET, "P", Side.YES, [("0.40", 50), ("0.58", 500)]
+    )
+    books[(Venue.KALSHI, Side.NO)] = book(Venue.KALSHI, "K", Side.NO, [("0.50", 1000)])
+    a = next(o for o in engine.evaluate(_match(), k, p, books) if o.direction == "A")
+    assert a.qty == 50  # deeper level would make every pair lose money
+    assert a.max_executable_qty == 550
+    assert a.qualified
+
+
+def test_min_edge_is_configurable(tmp_path, clock):
+    engine = _engine(tmp_path, clock, arbitrage={"min_net_edge_pct": "0.10"})
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    a = next(o for o in engine.evaluate(_match(), k, p, _books()) if o.direction == "A")
+    assert not a.qualified
+
+
+def test_stale_book_and_unverified_fee_block_execution(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t", category="Politics")  # fee unverified
+    a = next(o for o in engine.evaluate(_match(), k, p, _books()) if o.direction == "A")
+    assert a.status is OppStatus.ESTIMATED and not a.qualified
+
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books()
+    books[(Venue.KALSHI, Side.NO)] = book(
+        Venue.KALSHI, "K", Side.NO, [("0.50", 100)], fetched_at=NOW - timedelta(minutes=5)
+    )
+    a = next(o for o in engine.evaluate(_match(), k, p, books) if o.direction == "A")
+    assert not a.qualified
+    assert any("Stale" in r for r in a.reasons)
+
+
+def test_unapproved_match_is_never_executable(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    opps = engine.evaluate(_match(status=MatchStatus.REVIEW), k, p, _books())
+    assert opps and not any(o.qualified for o in opps)
+
+
+def test_inverted_polarity_buys_same_sides():
+    first, second, _ = direction_legs("A", "inverted")
+    assert first == (Venue.POLYMARKET, Side.YES) and second == (Venue.KALSHI, Side.YES)
+    first, second, _ = direction_legs("B", "inverted")
+    assert first == (Venue.KALSHI, Side.NO) and second == (Venue.POLYMARKET, Side.NO)
+
+
+def test_inverted_opportunity_prices_yes_yes(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books(ky="0.50")
+    a = next(o for o in engine.evaluate(_match("inverted"), k, p, books) if o.direction == "A")
+    assert a.leg_b.side is Side.YES
+    assert a.combined_cost == Decimal("90.00")
+    assert a.polarity == "inverted"

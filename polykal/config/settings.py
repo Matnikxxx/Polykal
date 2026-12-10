@@ -21,6 +21,10 @@ class RuntimeCfg(_M):
     stop_file: str = "data/STOP"
     log_level: str = "INFO"
     log_dir: str = "logs"
+    # Upper bound on approved matches whose books are fetched per scan.
+    max_matches_per_scan: int = 250
+    # Seconds a stop request waits for the in-flight scan before cancelling it.
+    stop_grace_seconds: float = 5.0
 
 
 class DatabaseCfg(_M):
@@ -43,6 +47,13 @@ class RiskCfg(_M):
     duplicate_cooldown_seconds: int = 900
     max_book_age_seconds: float = 8.0
     min_leg_liquidity_contracts: int = 5
+    max_capital_per_opportunity: Decimal = Decimal("50.00")
+    max_position_contracts: int = 500
+    max_platform_exposure_pct: Decimal = Decimal("0.30")
+    min_net_profit: Decimal = Decimal("0.05")
+    max_slippage_pct: Decimal = Decimal("0.02")
+    max_spread: Decimal = Decimal("0.10")
+    recovery_timeout_seconds: int = 300
 
 
 class ArbitrageCfg(_M):
@@ -51,6 +62,8 @@ class ArbitrageCfg(_M):
     depth_levels: int = 20
     slippage_buffer_ticks: int = 1
     settlement_payout: Decimal = Decimal("1.00")
+    # Fraction of displayed depth assumed NOT available to the bot.
+    liquidity_haircut_pct: Decimal = Decimal("0.25")
 
 
 class KalshiFeeCfg(_M):
@@ -65,6 +78,10 @@ class PolymarketFeeCfg(_M):
     fee_basis: Literal["symmetric", "notional"] = "symmetric"
     per_category_taker_rate: dict[str, Decimal] = Field(default_factory=dict)
     gas_cost_per_trade: Decimal = Decimal("0")
+    # When the fee for a market is not verified: reject it, or price it with a
+    # conservative upper-bound rate so any reported edge survives the real fee.
+    unverified_fee_policy: Literal["reject", "upper_bound"] = "upper_bound"
+    unverified_upper_bound_rate: Decimal = Decimal("0.10")
 
 
 class FxCfg(_M):
@@ -101,6 +118,20 @@ class ExecutionCfg(_M):
     unwind_extra_slippage_ticks: int = 1
     max_unwind_attempts: int = 2
     rng_seed: int | None = None
+    # Limit price = worst quoted level + this many ticks (IOC semantics).
+    limit_slippage_ticks: int = 1
+    latency_ms_max: int = 2000
+    # Re-read the live book before the second leg (real price movement).
+    refetch_second_leg_book: bool = True
+
+
+class RecoveryCfg(_M):
+    # auto: complete the short leg when economic, otherwise reduce the long leg.
+    # complete / reduce: only that action. wait: hold until the risk
+    # recovery_timeout_seconds, then act as auto.
+    policy: Literal["auto", "complete", "reduce", "wait"] = "auto"
+    # Largest loss per pair accepted to complete a hedge instead of reducing.
+    max_completion_loss_per_contract: Decimal = Decimal("0.02")
 
 
 class KalshiConnCfg(_M):
@@ -135,6 +166,7 @@ class UniverseCfg(_M):
     include_live_events: bool = True
     include_pre_event: bool = True
     max_time_to_expiry_hours: int = 240
+    exclude_title_keywords: list[str] = Field(default_factory=list)
 
 
 class Settings(_M):
@@ -147,6 +179,7 @@ class Settings(_M):
     fees: FeesCfg = FeesCfg()
     matching: MatchingCfg = MatchingCfg()
     execution: ExecutionCfg = ExecutionCfg()
+    recovery: RecoveryCfg = RecoveryCfg()
     connectors: ConnectorsCfg = ConnectorsCfg()
     universe: UniverseCfg = UniverseCfg()
 
@@ -155,6 +188,10 @@ _ENV_OVERRIDES = {
     "POLYKAL_DB_PATH": ("database", "path"),
     "POLYKAL_LOG_LEVEL": ("runtime", "log_level"),
     "POLYKAL_SCAN_INTERVAL_SECONDS": ("runtime", "scan_interval_seconds"),
+    "POLYKAL_MAX_MATCHES_PER_SCAN": ("runtime", "max_matches_per_scan"),
+    "POLYKAL_MIN_NET_EDGE_PCT": ("arbitrage", "min_net_edge_pct"),
+    "POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY": ("risk", "max_capital_per_opportunity"),
+    "POLYKAL_RECOVERY_POLICY": ("recovery", "policy"),
 }
 
 
