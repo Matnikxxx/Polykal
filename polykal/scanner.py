@@ -79,6 +79,8 @@ class Scanner:
         self.book_semaphore = asyncio.Semaphore(settings.runtime.max_concurrent_book_fetches)
         self.markets: dict[tuple[Venue, str], NormalizedMarket] = {}
         self.last_scan: dict[str, Any] = {}
+        self._universe: dict[str, Any] | None = None
+        self._discovered_at = None
 
     # ----- control ------------------------------------------------------
 
@@ -147,9 +149,37 @@ class Scanner:
             (polymarket_market, Side.YES),
             (polymarket_market, Side.NO),
         ]
-        results = await asyncio.gather(
-            *(self.fetch_book(m.venue, m.market_id, side) for m, side in keys)
-        )
+        both = getattr(self.kalshi, "get_order_books", None)
+        if both is not None:
+            # One Kalshi request yields both sides (NO asks = 1 - YES bids).
+            async def kalshi_pair():
+                try:
+                    async with self.book_semaphore:
+                        pair = await both(kalshi_market)
+                except Exception as exc:
+                    self.health.failure("kalshi_books", str(exc))
+                    return [None, None]
+                self.health.success("kalshi_books", "Order book fetched")
+                out = []
+                for side in (Side.YES, Side.NO):
+                    book = normalise_book(pair[side], self.settings.arbitrage.depth_levels)
+                    self.portfolio.mark(
+                        Venue.KALSHI, kalshi_market.market_id, side,
+                        book.best_bid.price if book.best_bid else None,
+                    )
+                    out.append(book)
+                return out
+
+            kalshi_books, *poly_books = await asyncio.gather(
+                kalshi_pair(),
+                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.YES),
+                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.NO),
+            )
+            results = [*kalshi_books, *poly_books]
+        else:
+            results = await asyncio.gather(
+                *(self.fetch_book(m.venue, m.market_id, side) for m, side in keys)
+            )
         now = self.clock.now()
         books: dict[tuple[Venue, Side], OrderBook] = {}
         for (market, side), book in zip(keys, results):
@@ -217,6 +247,69 @@ class Scanner:
 
     # ----- scanning -----------------------------------------------------
 
+    def _discovery_due(self) -> bool:
+        if self._universe is None or self._discovered_at is None:
+            return True
+        age = (self.clock.now() - self._discovered_at).total_seconds()
+        return age >= self.settings.runtime.discovery_interval_seconds
+
+    async def _refresh_universe(self, discovery_stats, scan_errors) -> None:
+        """Slow path: page every market, match, and cache the approved pairs."""
+        discovery = await self.discovery.discover()
+        self._check_stop()
+        kalshi_markets = discovery.by_venue.get(Venue.KALSHI, [])
+        polymarket_markets = discovery.by_venue.get(Venue.POLYMARKET, [])
+        self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
+        self.repository.upsert_markets(discovery.markets)
+
+        errors: list[str] = []
+        for venue in Venue:
+            component = f"{venue.value}_discovery"
+            if venue in discovery.errors:
+                error = discovery.errors[venue]
+                errors.append(f"{venue.value}: {error}")
+                self.health.failure(component, error)
+                self.repository.system_event("ERROR", component, error)
+            else:
+                self.health.success(
+                    component, "Discovery complete",
+                    market_count=len(discovery.by_venue.get(venue, [])),
+                )
+
+        decisions = await asyncio.to_thread(
+            self.matcher.match_all, kalshi_markets, polymarket_markets
+        )
+        self._check_stop()
+        self.repository.save_matches(decisions)
+        for decision in decisions:
+            if decision.status is not MatchStatus.REJECTED:
+                log_event(
+                    log, logging.INFO,
+                    f"Match {decision.status.value}: {decision.kalshi_market_id} ~ "
+                    f"{decision.polymarket_market_id} ({decision.confidence:.2f})",
+                    component="matching",
+                    match_id=decision.match_id,
+                    reasons=decision.reasons,
+                )
+        pairs = []
+        for d in decisions:
+            if d.status is not MatchStatus.APPROVED:
+                continue
+            k = self.markets.get((Venue.KALSHI, d.kalshi_market_id))
+            p = self.markets.get((Venue.POLYMARKET, d.polymarket_market_id))
+            if k and p:
+                pairs.append((d, k, p))
+        self._universe = {
+            "kalshi": len(kalshi_markets),
+            "polymarket": len(polymarket_markets),
+            "review": sum(d.status is MatchStatus.REVIEW for d in decisions),
+            "pairs": pairs,
+            "complete": discovery.complete,
+            "errors": errors,
+            "stats": {**discovery.stats, "matching": self.matcher.last_stats},
+        }
+        self._discovered_at = self.clock.now()
+
     async def scan_once(self) -> dict[str, Any]:
         scan_id = self.repository.start_scan(self.session_id)
         started = time.monotonic()
@@ -233,62 +326,36 @@ class Scanner:
             discovery_stats["positions"] = await self.manage_positions()
             self._check_stop()
 
-            discovery = await self.discovery.discover()
-            self._check_stop()
-            discovery_stats.update(discovery.stats)
-            complete = discovery.complete
+            if self._discovery_due():
+                await self._refresh_universe(discovery_stats, scan_errors)
+            else:
+                discovery_stats["discovery"] = "cached"
+            u = self._universe
+            counts["kalshi"], counts["polymarket"] = u["kalshi"], u["polymarket"]
+            counts["review"] = u["review"]
+            discovery_stats.update(u["stats"])
+            complete = u["complete"]
+            scan_errors.extend(u["errors"])
 
-            kalshi_markets = discovery.by_venue.get(Venue.KALSHI, [])
-            polymarket_markets = discovery.by_venue.get(Venue.POLYMARKET, [])
-            counts["kalshi"] = len(kalshi_markets)
-            counts["polymarket"] = len(polymarket_markets)
-            self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
-            self.repository.upsert_markets(discovery.markets)
-
-            for venue in Venue:
-                component = f"{venue.value}_discovery"
-                if venue in discovery.errors:
-                    error = discovery.errors[venue]
-                    scan_errors.append(f"{venue.value}: {error}")
-                    self.health.failure(component, error)
-                    self.repository.system_event("ERROR", component, error)
-                else:
-                    self.health.success(
-                        component, "Discovery complete",
-                        market_count=len(discovery.by_venue.get(venue, [])),
-                    )
-
-            decisions = await asyncio.to_thread(
-                self.matcher.match_all, kalshi_markets, polymarket_markets
-            )
-            self._check_stop()
-            self.repository.save_matches(decisions)
-            discovery_stats["matching"] = self.matcher.last_stats
-            counts["review"] = sum(d.status is MatchStatus.REVIEW for d in decisions)
-            for decision in decisions:
-                if decision.status is not MatchStatus.REJECTED:
-                    log_event(
-                        log, logging.INFO,
-                        f"Match {decision.status.value}: {decision.kalshi_market_id} ~ "
-                        f"{decision.polymarket_market_id} ({decision.confidence:.2f})",
-                        component="matching",
-                        match_id=decision.match_id,
-                        reasons=decision.reasons,
-                    )
-
-            approved = [d for d in decisions if d.status is MatchStatus.APPROVED]
+            now = self.clock.now()
+            pairs = [
+                (d, k, p) for d, k, p in u["pairs"]
+                if not any(t and t <= now for t in (k.effective_close, p.effective_close))
+            ]
             limit = self.settings.runtime.max_matches_per_scan
-            if len(approved) > limit:
-                scan_errors.append(f"Only {limit} of {len(approved)} approved matches evaluated")
+            if len(pairs) > limit:
+                scan_errors.append(f"Only {limit} of {len(pairs)} approved matches evaluated")
                 complete = False
-            for decision in approved[:limit]:
-                self._check_stop()
-                kalshi_market = self.markets.get((Venue.KALSHI, decision.kalshi_market_id))
-                poly_market = self.markets.get((Venue.POLYMARKET, decision.polymarket_market_id))
-                if not kalshi_market or not poly_market:
-                    continue
-                counts["approved"] += 1
-                await self._evaluate_match(scan_id, decision, kalshi_market, poly_market, counts)
+            counts["approved"] = len(pairs[:limit])
+            self._check_stop()
+            # Pairs are priced concurrently; the book semaphore and the
+            # per-venue rate limiter cap the request rate.
+            await asyncio.gather(
+                *(
+                    self._evaluate_match(scan_id, d, k, p, counts)
+                    for d, k, p in pairs[:limit]
+                )
+            )
 
             status = "complete" if complete and not scan_errors else "partial"
             self.repository.set_kv("last_successful_scan", self.clock.now().isoformat())

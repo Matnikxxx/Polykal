@@ -23,6 +23,9 @@ class RuntimeCfg(_M):
     log_dir: str = "logs"
     # Upper bound on approved matches whose books are fetched per scan.
     max_matches_per_scan: int = 250
+    # Full market paging + matching runs this often; faster scans only
+    # re-price the cached approved pairs.
+    discovery_interval_seconds: int = 300
     # Seconds a stop request waits for the in-flight scan before cancelling it.
     stop_grace_seconds: float = 5.0
 
@@ -188,6 +191,7 @@ _ENV_OVERRIDES = {
     "POLYKAL_DB_PATH": ("database", "path"),
     "POLYKAL_LOG_LEVEL": ("runtime", "log_level"),
     "POLYKAL_SCAN_INTERVAL_SECONDS": ("runtime", "scan_interval_seconds"),
+    "POLYKAL_DISCOVERY_INTERVAL_SECONDS": ("runtime", "discovery_interval_seconds"),
     "POLYKAL_MAX_MATCHES_PER_SCAN": ("runtime", "max_matches_per_scan"),
     "POLYKAL_MIN_NET_EDGE_PCT": ("arbitrage", "min_net_edge_pct"),
     "POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY": ("risk", "max_capital_per_opportunity"),

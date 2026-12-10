@@ -10,9 +10,13 @@ on:
         required: true
         default: "30"
       scan_interval_seconds:
-        description: "Seconds between scans (minimum 15)."
+        description: "Seconds between price scans (minimum 2)."
         required: true
         default: "60"
+      discovery_interval_seconds:
+        description: "Seconds between full market discovery + matching (price scans reuse the result in between)."
+        required: true
+        default: "300"
       min_net_edge_pct:
         description: "Minimum net edge after fees/slippage, as a fraction (0.01 = 1%)."
         required: true
@@ -108,6 +112,7 @@ jobs:
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           SCAN_INTERVAL_SECONDS: ${{ inputs.scan_interval_seconds }}
+          POLYKAL_DISCOVERY_INTERVAL_SECONDS: ${{ inputs.discovery_interval_seconds }}
           POLYKAL_MIN_NET_EDGE_PCT: ${{ inputs.min_net_edge_pct }}
           POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY: ${{ inputs.max_capital_per_opportunity }}
           POLYKAL_RECOVERY_POLICY: ${{ inputs.recovery_policy }}
