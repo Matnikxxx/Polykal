@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -28,7 +29,14 @@ def api_get(url: str, token: str) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # surface the 302 so we can follow it without the token
+
+
 def download(url: str, token: str) -> bytes:
+    """GitHub answers with a 302 to a pre-signed storage URL. urllib would
+    forward the Authorization header there, which storage rejects (401)."""
     request = urllib.request.Request(
         url,
         headers={
@@ -38,7 +46,18 @@ def download(url: str, token: str) -> bytes:
             "User-Agent": "polykal-paper-session",
         },
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        location = exc.headers.get("Location")
+        if exc.code not in (301, 302, 303, 307, 308) or not location:
+            raise
+    signed = urllib.request.Request(
+        location, headers={"User-Agent": "polykal-paper-session"}
+    )
+    with urllib.request.urlopen(signed, timeout=60) as response:
         return response.read()
 
 
