@@ -11,6 +11,7 @@ from pathlib import Path
 
 DB_PATH = Path(os.getenv("POLYKAL_DB_PATH", "data/polykal.db"))
 STATE_ZIP_NAME = "polykal-state.zip"
+STATE_ARTIFACT = "polykal-state"
 
 
 def api_get(url: str, token: str) -> dict:
@@ -72,41 +73,7 @@ def validate_sqlite(path: Path) -> None:
         connection.close()
 
 
-def main() -> None:
-    token = os.getenv("GITHUB_TOKEN")
-    repository = os.getenv("GITHUB_REPOSITORY")
-    current_run_id = os.getenv("GITHUB_RUN_ID")
-
-    if not token or not repository:
-        print("No GitHub token or repository context. Skipping restore.")
-        return
-
-    artifacts_url = (
-        f"https://api.github.com/repos/{repository}/actions/artifacts"
-        "?per_page=100"
-    )
-    payload = api_get(artifacts_url, token)
-    artifacts = payload.get("artifacts", [])
-
-    candidates = [
-        item
-        for item in artifacts
-        if item.get("name") == "polykal-state"
-        and not item.get("expired", False)
-        and str(item.get("workflow_run", {}).get("id", "")) != str(current_run_id)
-    ]
-
-    if not candidates:
-        print("No previous polykal-state artifact found. Starting fresh.")
-        return
-
-    candidates.sort(key=lambda item: item.get("created_at", ""), reverse=True)
-    artifact = candidates[0]
-    print(
-        "Restoring state artifact "
-        f"id={artifact.get('id')} created_at={artifact.get('created_at')}"
-    )
-
+def restore_artifact(artifact: dict, token: str) -> None:
     zip_bytes = download(artifact["archive_download_url"], token)
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as outer:
@@ -124,8 +91,59 @@ def main() -> None:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         temp = DB_PATH.with_suffix(".restored.tmp")
         temp.write_bytes(inner.read("polykal.db"))
-        validate_sqlite(temp)
-        temp.replace(DB_PATH)
+        try:
+            validate_sqlite(temp)
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
+        temp.replace(DB_PATH)  # atomic rename
+
+
+def main() -> None:
+    token = os.getenv("GITHUB_TOKEN")
+    repository = os.getenv("GITHUB_REPOSITORY")
+    current_run_id = os.getenv("GITHUB_RUN_ID")
+
+    if not token or not repository:
+        print("No GitHub token or repository context. Skipping restore.")
+        return
+
+    artifacts_url = (
+        f"https://api.github.com/repos/{repository}/actions/artifacts"
+        f"?name={STATE_ARTIFACT}&per_page=100"
+    )
+    payload = api_get(artifacts_url, token)
+    artifacts = payload.get("artifacts", [])
+
+    candidates = [
+        item
+        for item in artifacts
+        if item.get("name") == STATE_ARTIFACT
+        and not item.get("expired", False)
+        and str(item.get("workflow_run", {}).get("id", "")) != str(current_run_id)
+    ]
+
+    if not candidates:
+        print("No previous polykal-state artifact found. Starting fresh.")
+        return
+
+    candidates.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+    errors: list[str] = []
+
+    # Newest first; fall back to an older checkpoint if one is corrupt.
+    for artifact in candidates[:5]:
+        print(
+            "Restoring state artifact "
+            f"id={artifact.get('id')} created_at={artifact.get('created_at')}"
+        )
+        try:
+            restore_artifact(artifact, token)
+            break
+        except Exception as exc:
+            errors.append(f"{artifact.get('id')}: {exc}")
+            print(f"  rejected: {exc}", file=sys.stderr)
+    else:
+        raise RuntimeError(f"No valid state artifact could be restored: {errors}")
 
     print(f"Restored SQLite state to {DB_PATH}")
 
