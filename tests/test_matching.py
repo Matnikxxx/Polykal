@@ -1,0 +1,140 @@
+from datetime import timedelta
+
+from polykal.core.models import MatchStatus, Venue
+from polykal.matching.matcher import MarketMatcher, interval_minutes, parse_title
+
+from tests.conftest import NOW, make_settings, market
+
+CLOSE = NOW + timedelta(days=5)
+
+
+def _matcher(tmp_path, clock, mappings: str | None = None):
+    settings = make_settings(tmp_path)
+    if mappings is not None:
+        (tmp_path / "mappings.yaml").write_text(mappings, encoding="utf-8")
+    return MarketMatcher(settings.matching, clock)
+
+
+def _k(title, close=CLOSE, **kw):
+    return market(Venue.KALSHI, kw.pop("id", "K1"), title, close=close, **kw)
+
+
+def _p(title, close=CLOSE, **kw):
+    return market(Venue.POLYMARKET, kw.pop("id", "P1"), title, close=close, **kw)
+
+
+def test_normalisation_of_numbers_dates_and_synonyms():
+    a = parse_title("Will BTC be above $100k on Dec 31, 2026?")
+    b = parse_title("Bitcoin above $100,000 on December 31 2026")
+    assert a.numbers == b.numbers == {"100000"}
+    assert a.years == {"2026"}
+    assert a.direction == b.direction == "above"
+    assert a.words == b.words
+
+
+def test_equivalent_contract_is_approved_with_explanation(tmp_path, clock):
+    m = _matcher(tmp_path, clock)
+    d = m.compare(
+        _k("Will Bitcoin be above $100,000 on December 31, 2026?"),
+        _p("Bitcoin above $100k on Dec 31, 2026?"),
+    )
+    assert d.status is MatchStatus.APPROVED
+    assert d.polarity == "same"
+    assert any("Numeric terms match" in r for r in d.reasons)
+    assert any("Resolution sources match" in r for r in d.reasons)
+
+
+def test_different_threshold_is_rejected(tmp_path, clock):
+    d = _matcher(tmp_path, clock).compare(
+        _k("Will Bitcoin be above $100,000 on December 31, 2026?"),
+        _p("Bitcoin above $110,000 on December 31, 2026?"),
+    )
+    assert d.status is MatchStatus.REJECTED
+    assert any("Numeric terms differ" in r for r in d.reasons)
+
+
+def test_similar_title_with_different_expiry_is_rejected(tmp_path, clock):
+    d = _matcher(tmp_path, clock).compare(
+        _k("Will Bitcoin be above $100,000 on December 31, 2026?"),
+        _p("Will Bitcoin be above $100,000 on December 31, 2026?", close=CLOSE + timedelta(hours=6)),
+    )
+    assert d.status is MatchStatus.REJECTED
+    assert any("Expiry differs" in r for r in d.reasons)
+
+
+def test_different_resolution_source_is_rejected(tmp_path, clock):
+    d = _matcher(tmp_path, clock).compare(
+        _k("Will Bitcoin be above $100,000 on December 31, 2026?", source="https://a.com/x"),
+        _p("Will Bitcoin be above $100,000 on December 31, 2026?", source="https://b.com/y"),
+    )
+    assert d.status is MatchStatus.REJECTED
+
+
+def test_different_candidates_are_not_approved(tmp_path, clock):
+    d = _matcher(tmp_path, clock).compare(
+        _k("Will Gavin Newsom win the 2028 Democratic nomination?"),
+        _p("Will Pete Buttigieg win the 2028 Democratic nomination?"),
+    )
+    assert d.status is not MatchStatus.APPROVED
+
+
+def test_opposite_wording_is_inverted_and_needs_review(tmp_path, clock):
+    d = _matcher(tmp_path, clock).compare(
+        _k("Will Bitcoin be above $100,000 on December 31, 2026?"),
+        _p("Will Bitcoin be below $100,000 on December 31, 2026?"),
+    )
+    assert d.status is MatchStatus.REVIEW
+    assert d.polarity == "inverted"
+
+
+def test_manual_mapping_overrides_and_supports_inversion(tmp_path, clock):
+    m = _matcher(
+        tmp_path, clock,
+        "mappings:\n  - kalshi_market_id: K1\n    polymarket_market_id: P1\n"
+        "    approved: true\n    inverted: true\n    note: reviewed\n",
+    )
+    d = m.compare(_k("anything"), _p("something else"))
+    assert d.status is MatchStatus.APPROVED
+    assert d.method == "manual"
+    assert d.polarity == "inverted"
+
+    m = _matcher(
+        tmp_path, clock,
+        "mappings:\n  - kalshi: K1\n    polymarket: P1\n    approved: false\n",
+    )
+    assert m.compare(_k("x"), _p("x")).status is MatchStatus.REJECTED
+
+
+def test_crypto_up_down_windows_match_structurally(tmp_path, clock):
+    assert interval_minutes("Bitcoin Up or Down - December 10, 12:00PM-12:15PM ET") == 15
+    assert interval_minutes("BTC price up in next 15 mins?") == 15
+    close = NOW + timedelta(minutes=15)
+    m = _matcher(tmp_path, clock)
+    d = m.compare(
+        _k("BTC price up in next 15 mins?", close=close),
+        _p("Bitcoin Up or Down - December 10, 12:00PM-12:15PM ET", close=close),
+    )
+    assert d.method == "structural"
+    assert d.status is MatchStatus.APPROVED
+    hourly = m.compare(
+        _k("BTC price up in next 15 mins?", close=close),
+        _p("Bitcoin Up or Down - December 10, 11AM-12PM ET", close=close),
+    )
+    assert hourly.status is MatchStatus.REJECTED
+
+
+def test_match_all_blocks_far_apart_markets_and_resolves_ambiguity(tmp_path, clock):
+    m = _matcher(tmp_path, clock)
+    title = "Will Bitcoin be above $100,000 on December 31, 2026?"
+    kalshi = [_k(title)]
+    poly = [
+        _p(title, id="P1"),
+        _p(title, id="P2"),  # identical duplicate -> ambiguous
+        _p(title, id="P3", close=CLOSE + timedelta(days=30)),  # never compared
+    ]
+    decisions = m.match_all(kalshi, poly)
+    assert m.last_stats["pairs_compared"] == 2
+    statuses = sorted(d.status.value for d in decisions)
+    assert statuses == ["approved", "review"]
+    review = next(d for d in decisions if d.status is MatchStatus.REVIEW)
+    assert any("ambiguous" in r for r in review.reasons)

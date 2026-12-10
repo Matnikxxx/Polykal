@@ -1,98 +1,131 @@
+# PolyKal configuration. PAPER TRADING ONLY: there is no live order path.
+# Environment overrides (used by the GitHub workflow inputs):
+#   POLYKAL_DB_PATH, POLYKAL_LOG_LEVEL, POLYKAL_SCAN_INTERVAL_SECONDS,
+#   POLYKAL_MAX_MATCHES_PER_SCAN, POLYKAL_DISCOVERY_INTERVAL_SECONDS, POLYKAL_MIN_NET_EDGE_PCT,
+#   POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY, POLYKAL_RECOVERY_POLICY
 mode: paper
 
 runtime:
-  scan_interval_seconds: 20
-  max_concurrent_book_fetches: 8
-  stop_file: data/STOP
+  scan_interval_seconds: 20          # overridden by the workflow input
+  max_concurrent_book_fetches: 8     # parallel order-book requests
+  stop_file: data/STOP               # create this file to stop after the current scan
   log_level: INFO
-  log_dir: logs
+  log_dir: logs                      # logs/polykal.jsonl (structured) + session.log
+  discovery_interval_seconds: 300    # full market paging + matching; faster scans re-price cached pairs only
+  max_matches_per_scan: 250          # approved pairs priced per scan; excess marks the scan partial
+  stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 
 database:
   path: data/polykal.db
 
 capital:
-  starting_capital: "1000.00"
+  starting_capital: "1000.00"        # used only when a NEW paper account is created
   reporting_currency: USD
 
 risk:
-  max_risk_per_trade_pct: "0.01"
-  max_concurrent_positions: 2
-  max_total_exposure_pct: "0.40"
-  max_unhedged_exposure_pct: "0.02"
-  max_daily_loss_pct: "0.05"
-  max_drawdown_pct: "0.15"
+  max_risk_per_trade_pct: "0.01"     # capital per opportunity as a fraction of capital
+  max_capital_per_opportunity: "50.00"  # absolute cap per opportunity (the lower cap wins)
+  max_position_contracts: 500        # contracts per position
+  max_concurrent_positions: 2        # simultaneous open arbitrage positions
+  max_total_exposure_pct: "0.40"     # invested capital / capital
+  max_platform_exposure_pct: "0.30"  # invested capital on one venue / capital
+  max_unhedged_exposure_pct: "0.02"  # cost of unhedged contracts / capital; new trades stop above it
+  max_daily_loss_pct: "0.05"         # equity drop since the first snapshot of the UTC day
+  max_drawdown_pct: "0.15"           # equity drop from the high-water mark
   min_contracts_per_trade: 1
-  duplicate_cooldown_seconds: 900
-  max_book_age_seconds: 8
+  min_net_profit: "0.05"             # dollars of expected net profit at the approved size
+  max_slippage_pct: "0.02"           # depth slippage / required capital
+  max_spread: "0.10"                 # bid-ask spread on either leg
+  duplicate_cooldown_seconds: 900    # same pair+direction cannot re-enter within this window
+  max_book_age_seconds: 8            # older books are rejected as stale
   min_leg_liquidity_contracts: 5
+  recovery_timeout_seconds: 300      # after this, unhedged exposure is force-recovered
 
 arbitrage:
-  min_net_edge_pct: "0.01"
+  min_net_edge_pct: "0.01"           # net profit / required capital; default 1%
   max_contracts_per_opportunity: 2000
-  depth_levels: 20
-  slippage_buffer_ticks: 1
+  depth_levels: 20                   # order-book levels examined per side
+  slippage_buffer_ticks: 1           # extra ticks per leg reserved as a cost buffer
   settlement_payout: "1.00"
+  liquidity_haircut_pct: "0.25"      # share of displayed depth assumed NOT available
 
 fees:
   kalshi:
-    taker_rate: "0.07"
+    taker_rate: "0.07"               # fee = ceil_cent(rate * C * P * (1 - P))
     maker_rate: "0.0025"
-    per_series_taker_rate: {}
+    per_series_taker_rate: {}        # e.g. {KXBTCD: "0.035"}
     settlement_fee_per_contract: "0.00"
   polymarket:
     taker_rate: "0.00"
-    fee_basis: symmetric
-    per_category_taker_rate: {}
+    fee_basis: symmetric             # symmetric: rate*C*P*(1-P); notional: rate*C*P
+    per_category_taker_rate: {}      # verified per-category rates count as reliable
     gas_cost_per_trade: "0.00"
+    unverified_fee_policy: upper_bound   # reject | upper_bound
+    unverified_upper_bound_rate: "0.10"  # conservative rate when the fee is unverified
   fx:
     usd_per_quote: {USD: "1.00"}
 
 matching:
   strike_tolerance_abs: "0"
-  max_expiry_delta_seconds: 60
-  review_expiry_delta_seconds: 300
+  max_expiry_delta_seconds: 60       # auto-approval requires expiries this close
+  review_expiry_delta_seconds: 300   # up to this: review only; beyond: rejected
   allow_boundary_mismatch: false
   require_same_resolution_source: true
   source_equivalence_file: config/source_equivalence.yaml
-  manual_mappings_file: config/mappings.yaml
+  manual_mappings_file: config/mappings.yaml   # reviewed mappings (approved / inverted)
   min_auto_confidence: "0.80"
   title_similarity_review_threshold: "0.86"
 
 execution:
   mode: automatic
-  legs_sequential: true
+  legs_sequential: true              # second leg sized to the first leg's fill
   latency_ms_mean: 350
   latency_ms_jitter: 250
-  price_drift_ticks_std: "0.7"
-  liquidity_decay_pct: "0.20"
-  leg_failure_prob: "0.03"
-  partial_fill_floor_pct: "0.35"
-  unwind_extra_slippage_ticks: 1
-  max_unwind_attempts: 2
+  latency_ms_max: 2000
+  price_drift_ticks_std: "0.7"       # book drift between quote and fill
+  liquidity_decay_pct: "0.20"        # up to this share of each level disappears
+  leg_failure_prob: "0.03"           # simulated venue rejection probability
+  partial_fill_floor_pct: "0.35"     # kept for compatibility; fills now come from depth
+  limit_slippage_ticks: 1            # IOC limit = worst quoted level + ticks
+  refetch_second_leg_book: true      # use the live book for the second leg
+  unwind_extra_slippage_ticks: 1     # recovery sells: limit = best bid - ticks
+  max_unwind_attempts: 2             # recovery attempts per check
   rng_seed: null
+
+recovery:
+  policy: auto                       # auto | complete | reduce | wait
+  max_completion_loss_per_contract: "0.02"
 
 connectors:
   kalshi:
     base_url: https://api.elections.kalshi.com/trade-api/v2
     page_limit: 1000
-    max_pages: 40
+    max_pages: 40                    # reaching it marks discovery incomplete
     requests_per_second: 8
     timeout_seconds: 12
     max_retries: 4
   polymarket:
     gamma_url: https://gamma-api.polymarket.com
     clob_url: https://clob.polymarket.com
-    page_limit: 500
+    page_limit: 500                  # capped at 100 per keyset page
     max_pages: 40
     requests_per_second: 8
     timeout_seconds: 12
     max_retries: 4
 
 universe:
-  categories: all
-  crypto_enabled: true
+  categories: all                    # or a list, e.g. [Politics, Economics]
+  crypto_enabled: true               # includes short-duration crypto up/down markets
   crypto_assets: [BTC, ETH]
   crypto_intervals: ["5m", "15m", "1h", "1d"]
   include_live_events: true
   include_pre_event: true
-  max_time_to_expiry_hours: 240
+  max_time_to_expiry_hours: 240      # discovery window for both venues
+  exclude_title_keywords: []
+  include_sports: true               # sports game markets (moneyline) on both venues
+
+sports:
+  # Auto-approved when league, both teams and game date match on both venues.
+  # NFL is left out: ties are possible and venues may settle a tie differently.
+  auto_approve_leagues: [NBA, NHL, MLB]
+  trust_official_results: true       # league result decides both venues; source URLs may differ

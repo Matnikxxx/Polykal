@@ -1,6 +1,8 @@
+"""PolyKal paper-only arbitrage system."""
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
@@ -17,8 +19,67 @@ from ..core.models import (
     Venue,
 )
 from ..core.money import D
-from ..orderbooks.book import executable_quantity, quote_buy
-from .fees import FeeCalculator
+from ..orderbooks.book import (
+    DepthQuote,
+    available_quantity,
+    depth_breakpoints,
+    quote_buy,
+    validate_book,
+)
+from .fees import FeeCalculator, FeeEstimate
+
+TICK = D("0.01")
+
+
+@dataclass(frozen=True)
+class _Sized:
+    qty: int
+    first: DepthQuote
+    second: DepthQuote
+    first_fee: FeeEstimate
+    second_fee: FeeEstimate
+    gross_cost: Decimal
+    fees: Decimal
+    slippage_allowance: Decimal
+    capital: Decimal
+    payout: Decimal
+    net_profit: Decimal
+    edge: Decimal
+
+
+def direction_legs(
+    direction: str,
+    polarity: str,
+) -> tuple[tuple[Venue, Side], tuple[Venue, Side], str]:
+    """Return (first leg, second leg, label) for a direction.
+
+    Each pair pays exactly one settlement payout whatever the outcome:
+    same polarity  -> YES on one venue + NO on the other;
+    inverted       -> Kalshi YES == Polymarket NO, so YES+YES or NO+NO.
+    """
+    if polarity == "inverted":
+        if direction == "A":
+            return (
+                (Venue.POLYMARKET, Side.YES),
+                (Venue.KALSHI, Side.YES),
+                "YES Polymarket + YES Kalshi (inverted contracts)",
+            )
+        return (
+            (Venue.KALSHI, Side.NO),
+            (Venue.POLYMARKET, Side.NO),
+            "NO Kalshi + NO Polymarket (inverted contracts)",
+        )
+    if direction == "A":
+        return (
+            (Venue.POLYMARKET, Side.YES),
+            (Venue.KALSHI, Side.NO),
+            "YES Polymarket + NO Kalshi",
+        )
+    return (
+        (Venue.KALSHI, Side.YES),
+        (Venue.POLYMARKET, Side.NO),
+        "YES Kalshi + NO Polymarket",
+    )
 
 
 class ArbitrageEngine:
@@ -31,6 +92,11 @@ class ArbitrageEngine:
         self.clock = clock or SystemClock()
         self.fees = FeeCalculator(settings.fees)
 
+    @property
+    def available_fraction(self) -> Decimal:
+        haircut = self.settings.arbitrage.liquidity_haircut_pct
+        return max(D(0), D(1) - haircut)
+
     @staticmethod
     def _opportunity_id(
         match_id: str,
@@ -42,141 +108,193 @@ class ArbitrageEngine:
         )
         return hashlib.sha256(payload).hexdigest()[:24]
 
+    def leg_fee(
+        self,
+        market: NormalizedMarket,
+        qty: int,
+        price: Decimal,
+    ) -> FeeEstimate:
+        return self.fees.taker_fee(
+            market.venue,
+            qty,
+            price,
+            series=market.event_id,
+            category=market.category,
+        )
+
+    def _size(
+        self,
+        qty: int,
+        first_market: NormalizedMarket,
+        first_book: OrderBook,
+        second_market: NormalizedMarket,
+        second_book: OrderBook,
+    ) -> _Sized | None:
+        fraction = self.available_fraction
+        first = quote_buy(first_book, qty, available_fraction=fraction)
+        second = quote_buy(second_book, qty, available_fraction=fraction)
+
+        if not first.complete or not second.complete:
+            return None
+
+        first_fee = self.leg_fee(first_market, qty, first.vwap)
+        second_fee = self.leg_fee(second_market, qty, second.vwap)
+        gross = first.gross_cost + second.gross_cost
+        fees = first_fee.amount + second_fee.amount
+        allowance = (
+            D(self.settings.arbitrage.slippage_buffer_ticks) * TICK * D(qty) * D(2)
+        )
+        payout = self.settings.arbitrage.settlement_payout * D(qty)
+        capital = gross + fees + allowance
+        net = payout - capital
+        edge = net / capital if capital > 0 else D("-1")
+        return _Sized(
+            qty, first, second, first_fee, second_fee, gross, fees,
+            allowance, capital, payout, net, edge,
+        )
+
+    def best_size(
+        self,
+        first_market: NormalizedMarket,
+        first_book: OrderBook,
+        second_market: NormalizedMarket,
+        second_book: OrderBook,
+    ) -> tuple[_Sized | None, int]:
+        """Pick the quantity with the highest net profit that clears the edge.
+
+        Candidates are the cumulative depth breakpoints of both books, so
+        each candidate is where the marginal price changes. Returns the
+        chosen sizing and the largest quantity both books could fill.
+        """
+        fraction = self.available_fraction
+        maximum = min(
+            self.settings.arbitrage.max_contracts_per_opportunity,
+            available_quantity(first_book, fraction),
+            available_quantity(second_book, fraction),
+        )
+        if maximum <= 0:
+            return None, 0
+
+        candidates = {maximum}
+        for point in depth_breakpoints(first_book, fraction) + depth_breakpoints(
+            second_book, fraction
+        ):
+            if 0 < point <= maximum:
+                candidates.add(point)
+        candidates.add(1)
+
+        min_edge = self.settings.arbitrage.min_net_edge_pct
+        best_ok: _Sized | None = None
+        best_any: _Sized | None = None
+
+        for qty in sorted(candidates):
+            sized = self._size(
+                qty, first_market, first_book, second_market, second_book
+            )
+            if sized is None:
+                continue
+            if best_any is None or sized.edge > best_any.edge:
+                best_any = sized
+            if sized.edge >= min_edge and (
+                best_ok is None or sized.net_profit > best_ok.net_profit
+            ):
+                best_ok = sized
+
+        return (best_ok or best_any), maximum
+
+    def _leg(
+        self,
+        market: NormalizedMarket,
+        book: OrderBook,
+        depth: DepthQuote,
+        fee: FeeEstimate,
+        qty: int,
+        now: datetime,
+    ) -> LegQuote:
+        return LegQuote(
+            venue=market.venue,
+            market_id=market.market_id,
+            side=book.side,
+            token=market.yes_token if book.side is Side.YES else market.no_token,
+            qty=qty,
+            gross_cost=depth.gross_cost,
+            vwap=depth.vwap,
+            fee=fee.amount,
+            top_price=depth.top_price,
+            levels_used=depth.levels_used,
+            book_age_s=book.age_seconds(now),
+            best_bid=book.best_bid.price if book.best_bid else None,
+            spread=book.spread,
+            available_qty=available_quantity(book, self.available_fraction),
+            slippage=depth.slippage,
+            close_time=market.effective_close,
+            title=market.title,
+            event_id=market.event_id,
+            category=market.category,
+        )
+
     def _build(
         self,
         match: MatchDecision,
         direction: str,
+        label: str,
         first_market: NormalizedMarket,
         first_book: OrderBook,
         second_market: NormalizedMarket,
         second_book: OrderBook,
     ) -> Opportunity | None:
         now = self.clock.now()
+        risk = self.settings.risk
+        max_age = risk.max_book_age_seconds
 
-        maximum = self.settings.arbitrage.max_contracts_per_opportunity
-        qty = executable_quantity(first_book, second_book, maximum)
-
-        if qty <= 0:
+        book_problems = [
+            f"{book.venue.value} {book.side.value}: {problem}"
+            for book in (first_book, second_book)
+            if (problem := validate_book(book, now, max_age))
+        ]
+        # A book with no asks cannot be priced at all.
+        if not first_book.asks or not second_book.asks:
             return None
 
-        first_depth = quote_buy(first_book, qty)
-        second_depth = quote_buy(second_book, qty)
-
-        if not first_depth.complete or not second_depth.complete:
+        sized, maximum = self.best_size(
+            first_market, first_book, second_market, second_book
+        )
+        if sized is None:
             return None
 
-        if first_market.venue is Venue.KALSHI:
-            first_fee = self.fees.kalshi_taker_fee(
-                qty,
-                first_depth.vwap,
-                first_market.event_id,
-            )
-        else:
-            first_fee = self.fees.polymarket_taker_fee(
-                qty,
-                first_depth.vwap,
-                first_market.category,
-            )
-
-        if second_market.venue is Venue.KALSHI:
-            second_fee = self.fees.kalshi_taker_fee(
-                qty,
-                second_depth.vwap,
-                second_market.event_id,
-            )
-        else:
-            second_fee = self.fees.polymarket_taker_fee(
-                qty,
-                second_depth.vwap,
-                second_market.category,
-            )
-
-        leg_a = LegQuote(
-            venue=first_market.venue,
-            market_id=first_market.market_id,
-            side=first_book.side,
-            token=(
-                first_market.yes_token
-                if first_book.side is Side.YES
-                else first_market.no_token
-            ),
-            qty=qty,
-            gross_cost=first_depth.gross_cost,
-            vwap=first_depth.vwap,
-            fee=first_fee.amount,
-            top_price=first_depth.top_price,
-            levels_used=first_depth.levels_used,
-            book_age_s=first_book.age_seconds(now),
+        qty = sized.qty
+        leg_a = self._leg(
+            first_market, first_book, sized.first, sized.first_fee, qty, now
+        )
+        leg_b = self._leg(
+            second_market, second_book, sized.second, sized.second_fee, qty, now
         )
 
-        leg_b = LegQuote(
-            venue=second_market.venue,
-            market_id=second_market.market_id,
-            side=second_book.side,
-            token=(
-                second_market.yes_token
-                if second_book.side is Side.YES
-                else second_market.no_token
-            ),
-            qty=qty,
-            gross_cost=second_depth.gross_cost,
-            vwap=second_depth.vwap,
-            fee=second_fee.amount,
-            top_price=second_depth.top_price,
-            levels_used=second_depth.levels_used,
-            book_age_s=second_book.age_seconds(now),
-        )
+        spreads = [s for s in (leg_a.spread, leg_b.spread) if s is not None]
+        max_spread = max(spreads) if spreads else None
+        slippage_cost = sized.first.slippage + sized.second.slippage
 
-        gross_cost = first_depth.gross_cost + second_depth.gross_cost
-        fees_total = first_fee.amount + second_fee.amount
-
-        tick = D("0.01")
-        slippage_allowance = (
-            D(self.settings.arbitrage.slippage_buffer_ticks)
-            * tick
-            * D(qty)
-            * D(2)
-        )
-
-        expected_payout = self.settings.arbitrage.settlement_payout * D(qty)
-        capital_required = gross_cost + fees_total + slippage_allowance
-        net_profit = expected_payout - capital_required
-        net_edge_pct = (
-            net_profit / capital_required
-            if capital_required > 0
-            else D("-1")
-        )
-
-        costs_reliable = first_fee.reliable and second_fee.reliable
-        stale = max(leg_a.book_age_s, leg_b.book_age_s) > (
-            self.settings.risk.max_book_age_seconds
-        )
-        enough_liquidity = qty >= (
-            self.settings.risk.min_leg_liquidity_contracts
-        )
-
-        reasons: list[str] = []
+        reasons: list[str] = list(book_problems)
+        costs_reliable = sized.first_fee.reliable and sized.second_fee.reliable
 
         if not costs_reliable:
-            reasons.append(
-                "At least one venue fee is unverified; discovery only"
-            )
-
-        if stale:
-            reasons.append("One or both order books are stale")
-
-        if not enough_liquidity:
+            reasons.append("At least one venue fee is unverified; discovery only")
+        if qty < risk.min_leg_liquidity_contracts:
             reasons.append("Leg liquidity is below the configured minimum")
+        if sized.edge < self.settings.arbitrage.min_net_edge_pct:
+            reasons.append(
+                f"Net edge {sized.edge:.4f} is below the "
+                f"{self.settings.arbitrage.min_net_edge_pct} threshold"
+            )
+        if match.status.value != "approved":
+            reasons.append("Market equivalence is not approved")
 
-        if net_edge_pct < self.settings.arbitrage.min_net_edge_pct:
-            reasons.append("Net edge is below the configured threshold")
-
-        qualified = (
-            costs_reliable
-            and not stale
-            and enough_liquidity
-            and net_edge_pct >= self.settings.arbitrage.min_net_edge_pct
-        )
+        qualified = costs_reliable and not reasons
+        reasons += [
+            fee.reason
+            for fee in (sized.first_fee, sized.second_fee)
+            if fee.bounded
+        ]
 
         if qualified:
             status = OppStatus.EXECUTABLE
@@ -185,41 +303,37 @@ class ArbitrageEngine:
         else:
             status = OppStatus.REJECTED
 
-        label = (
-            "YES Polymarket + NO Kalshi"
-            if direction == "A"
-            else "YES Kalshi + NO Polymarket"
-        )
-
         return Opportunity(
-            opportunity_id=self._opportunity_id(
-                match.match_id,
-                direction,
-                now,
-            ),
+            opportunity_id=self._opportunity_id(match.match_id, direction, now),
             match_id=match.match_id,
             direction=direction,
             label=label,
             qty=qty,
             leg_a=leg_a,
             leg_b=leg_b,
-            combined_cost=gross_cost,
-            cost_per_contract=gross_cost / D(qty),
-            gross_edge_per_contract=(
-                expected_payout - gross_cost
-            ) / D(qty),
-            fees_total=fees_total,
-            slippage_allowance=slippage_allowance,
-            expected_payout=expected_payout,
-            net_profit=net_profit,
-            capital_required=capital_required,
-            net_edge_pct=net_edge_pct,
+            combined_cost=sized.gross_cost,
+            cost_per_contract=sized.gross_cost / D(qty),
+            gross_edge_per_contract=(sized.payout - sized.gross_cost) / D(qty),
+            fees_total=sized.fees,
+            slippage_allowance=sized.slippage_allowance,
+            expected_payout=sized.payout,
+            net_profit=sized.net_profit,
+            capital_required=sized.capital,
+            net_edge_pct=sized.edge,
             qualified=qualified,
             status=status,
             reasons=reasons,
             confidence=match.confidence,
             max_book_age_s=max(leg_a.book_age_s, leg_b.book_age_s),
             created_at=now,
+            polarity=match.polarity,
+            gross_profit=sized.payout - sized.gross_cost,
+            slippage_cost=slippage_cost,
+            available_liquidity=min(leg_a.available_qty, leg_b.available_qty),
+            max_executable_qty=maximum,
+            roi=sized.edge,
+            remaining_exposure=sized.capital,
+            max_spread=max_spread,
         )
 
     def evaluate(
@@ -229,40 +343,23 @@ class ArbitrageEngine:
         polymarket: NormalizedMarket,
         books: dict[tuple[Venue, Side], OrderBook],
     ) -> list[Opportunity]:
-        required = [
-            (Venue.POLYMARKET, Side.YES),
-            (Venue.POLYMARKET, Side.NO),
-            (Venue.KALSHI, Side.YES),
-            (Venue.KALSHI, Side.NO),
-        ]
-
-        if any(key not in books for key in required):
-            return []
-
+        markets = {Venue.KALSHI: kalshi, Venue.POLYMARKET: polymarket}
         opportunities: list[Opportunity] = []
 
-        direction_a = self._build(
-            match,
-            "A",
-            polymarket,
-            books[(Venue.POLYMARKET, Side.YES)],
-            kalshi,
-            books[(Venue.KALSHI, Side.NO)],
-        )
-
-        if direction_a:
-            opportunities.append(direction_a)
-
-        direction_b = self._build(
-            match,
-            "B",
-            kalshi,
-            books[(Venue.KALSHI, Side.YES)],
-            polymarket,
-            books[(Venue.POLYMARKET, Side.NO)],
-        )
-
-        if direction_b:
-            opportunities.append(direction_b)
+        for direction in ("A", "B"):
+            first, second, label = direction_legs(direction, match.polarity)
+            if first not in books or second not in books:
+                continue
+            opportunity = self._build(
+                match,
+                direction,
+                label,
+                markets[first[0]],
+                books[first],
+                markets[second[0]],
+                books[second],
+            )
+            if opportunity:
+                opportunities.append(opportunity)
 
         return opportunities

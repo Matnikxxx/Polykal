@@ -12,6 +12,8 @@ class FeeEstimate:
     amount: Decimal
     reliable: bool
     reason: str
+    # True when priced with the conservative upper-bound rate.
+    bounded: bool = False
 
 
 class FeeCalculator:
@@ -25,9 +27,15 @@ class FeeCalculator:
         series: str | None = None,
     ) -> FeeEstimate:
         rate = self.config.kalshi.taker_rate
+        per_series = self.config.kalshi.per_series_taker_rate
 
-        if series and series in self.config.kalshi.per_series_taker_rate:
-            rate = self.config.kalshi.per_series_taker_rate[series]
+        if series:
+            # Event tickers look like SERIES-DATE; rates are keyed by series.
+            prefix = series.split("-")[0]
+            if series in per_series:
+                rate = per_series[series]
+            elif prefix in per_series:
+                rate = per_series[prefix]
 
         p = max(D(0), min(D(1), D(price)))
         raw = rate * D(contracts) * p * (D(1) - p)
@@ -49,6 +57,7 @@ class FeeCalculator:
         price: Decimal,
         category: str | None = None,
     ) -> FeeEstimate:
+        bounded = False
         configured_categories = self.config.polymarket.per_category_taker_rate
         category_key = category or ""
 
@@ -64,6 +73,17 @@ class FeeCalculator:
                 if reliable
                 else "Polymarket fee is zero and not verified for this category"
             )
+            if (
+                not reliable
+                and self.config.polymarket.unverified_fee_policy == "upper_bound"
+            ):
+                rate = max(rate, self.config.polymarket.unverified_upper_bound_rate)
+                reliable = True
+                bounded = True
+                reason = (
+                    "Polymarket fee unverified; priced at the configured "
+                    f"upper-bound rate {rate}"
+                )
 
         p = max(D(0), min(D(1), D(price)))
 
@@ -78,4 +98,22 @@ class FeeCalculator:
             amount=amount,
             reliable=reliable,
             reason=reason,
+            bounded=bounded,
         )
+    def taker_fee(
+        self,
+        venue,
+        contracts: int,
+        price: Decimal,
+        *,
+        series: str | None = None,
+        category: str | None = None,
+    ) -> FeeEstimate:
+        """Taker fee for either venue; used for buys and sells alike."""
+        from ..core.models import Venue
+
+        if contracts <= 0:
+            return FeeEstimate(amount=D(0), reliable=True, reason="No contracts")
+        if venue is Venue.KALSHI:
+            return self.kalshi_taker_fee(contracts, price, series)
+        return self.polymarket_taker_fee(contracts, price, category)

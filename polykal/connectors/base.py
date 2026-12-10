@@ -23,6 +23,10 @@ class MarketDataConnector(ABC):
         """Return the current order book for one outcome."""
         raise NotImplementedError
 
+    async def get_market_result(self, market_id: str) -> str | None:
+        """Settled outcome 'YES'/'NO', or None while unresolved."""
+        return None
+
     async def close(self) -> None:
         """Close network resources."""
         return None

@@ -1,18 +1,46 @@
 name: PolyKal Paper Session
 
+# Manual start only (Actions tab -> "PolyKal Paper Session" -> "Run workflow").
+# There is deliberately no schedule/cron trigger.
 on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: "Session duration in minutes. Max 60."
+        description: "Session duration in minutes (1-330)."
         required: true
         default: "30"
       scan_interval_seconds:
-        description: "Seconds between scans. Minimum 30."
+        description: "Seconds between price scans (minimum 2)."
         required: true
         default: "60"
+      discovery_interval_seconds:
+        description: "Seconds between full market discovery + matching (price scans reuse the result in between)."
+        required: true
+        default: "300"
+      collect_samples:
+        description: "Before the session, save real sports market samples to reports/samples/ (diagnostic)."
+        type: boolean
+        default: false
+      min_net_edge_pct:
+        description: "Minimum net edge after fees/slippage, as a fraction (0.01 = 1%)."
+        required: true
+        default: "0.01"
+      max_capital_per_opportunity:
+        description: "Maximum paper dollars committed to one opportunity."
+        required: true
+        default: "50"
+      recovery_policy:
+        description: "What to do with one-sided fills."
+        required: true
+        type: choice
+        default: "auto"
+        options:
+          - "auto"
+          - "complete"
+          - "reduce"
+          - "wait"
       restore_state:
-        description: "Restore latest SQLite state artifact"
+        description: "Restore the paper account from the latest state artifact. 'false' starts a NEW account."
         required: true
         type: choice
         default: "true"
@@ -20,6 +48,8 @@ on:
           - "true"
           - "false"
 
+# One session at a time. A second run waits in the queue; it never cancels
+# the running session (cancel-in-progress: false).
 concurrency:
   group: polykal-paper-session
   cancel-in-progress: false
@@ -32,14 +62,14 @@ jobs:
   paper-session:
     name: Run paper-only arbitrage session
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # Session (max 330) + setup/teardown headroom; GitHub's limit is 360.
+    timeout-minutes: 355
 
     env:
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: ${{ github.workspace }}
       POLYKAL_GITHUB_ACTIONS: "1"
       POLYKAL_DB_PATH: "data/polykal.db"
-      POLYKAL_LOG_PATH: "logs/polykal.jsonl"
 
     steps:
       - name: Checkout repository
@@ -63,6 +93,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run unit tests
+        run: python -m pytest -q -p no:cacheprovider
+
       - name: Prepare runtime folders
         run: mkdir -p data logs reports artifacts
 
@@ -79,14 +112,27 @@ jobs:
           python scripts/init_db.py
           python scripts/github_validate_state.py
 
+      - name: Collect sports market samples
+        if: ${{ inputs.collect_samples }}
+        continue-on-error: true
+        run: python scripts/sample_markets.py
+
       - name: Run paper session
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
           SCAN_INTERVAL_SECONDS: ${{ inputs.scan_interval_seconds }}
+          POLYKAL_DISCOVERY_INTERVAL_SECONDS: ${{ inputs.discovery_interval_seconds }}
+          POLYKAL_MIN_NET_EDGE_PCT: ${{ inputs.min_net_edge_pct }}
+          POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY: ${{ inputs.max_capital_per_opportunity }}
+          POLYKAL_RECOVERY_POLICY: ${{ inputs.recovery_policy }}
           POLYKAL_RUN_ID: ${{ github.run_id }}
           POLYKAL_RUN_NUMBER: ${{ github.run_number }}
+        # On "Cancel workflow" the runner sends SIGINT then SIGTERM; the
+        # session stops at a safe point and records its state before exit.
         run: python scripts/github_run_session.py
 
+      # The steps below run even after cancellation or failure so the paper
+      # account is always checkpointed.
       - name: Build offline dashboard
         if: always()
         env:
@@ -105,7 +151,7 @@ jobs:
         with:
           name: polykal-state
           path: artifacts/polykal-state.zip
-          retention-days: 30
+          retention-days: 90
           if-no-files-found: error
 
       - name: Upload dashboard and logs
