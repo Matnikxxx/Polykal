@@ -205,7 +205,8 @@ class KalshiConnector(MarketDataConnector):
                 levels.append(BookLevel(price=price, size=size))
         return levels
 
-    async def get_order_book(self, market: NormalizedMarket, side: Side) -> OrderBook:
+    async def get_order_books(self, market: NormalizedMarket) -> dict[Side, OrderBook]:
+        """Both outcome books from a single request."""
         data = await self.http.get_json(
             f"/markets/{market.market_id}/orderbook",
             params={"depth": 100},
@@ -222,24 +223,25 @@ class KalshiConnector(MarketDataConnector):
         no_bids.sort(key=lambda level: level.price, reverse=True)
         now = datetime.now(timezone.utc)
 
-        if side is Side.YES:
-            asks = sorted(
-                [BookLevel(price=D(1) - level.price, size=level.size) for level in no_bids],
+        def asks_from(bids: list[BookLevel]) -> list[BookLevel]:
+            return sorted(
+                [BookLevel(price=D(1) - level.price, size=level.size) for level in bids],
                 key=lambda level: level.price,
             )
-            return OrderBook(
-                venue=self.venue, market_id=market.market_id, side=side,
-                bids=yes_bids, asks=asks, source_ts=None, fetched_at=now,
-            )
 
-        asks = sorted(
-            [BookLevel(price=D(1) - level.price, size=level.size) for level in yes_bids],
-            key=lambda level: level.price,
-        )
-        return OrderBook(
-            venue=self.venue, market_id=market.market_id, side=side,
-            bids=no_bids, asks=asks, source_ts=None, fetched_at=now,
-        )
+        return {
+            Side.YES: OrderBook(
+                venue=self.venue, market_id=market.market_id, side=Side.YES,
+                bids=yes_bids, asks=asks_from(no_bids), source_ts=None, fetched_at=now,
+            ),
+            Side.NO: OrderBook(
+                venue=self.venue, market_id=market.market_id, side=Side.NO,
+                bids=no_bids, asks=asks_from(yes_bids), source_ts=None, fetched_at=now,
+            ),
+        }
+
+    async def get_order_book(self, market: NormalizedMarket, side: Side) -> OrderBook:
+        return (await self.get_order_books(market))[side]
 
     async def get_market_result(self, market_id: str) -> str | None:
         """Settled outcome 'YES'/'NO', or None while unresolved."""

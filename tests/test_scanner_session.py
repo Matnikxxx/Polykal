@@ -112,7 +112,7 @@ def test_session_input_validation():
     with pytest.raises(ValueError):
         validate_session_inputs(0, 60)
     with pytest.raises(ValueError):
-        validate_session_inputs(30, 5)
+        validate_session_inputs(30, 1)
 
 
 async def test_session_cancel_signal_saves_state(tmp_path, clock):
@@ -171,3 +171,67 @@ async def test_report_contains_all_sections(tmp_path, clock):
 
 def test_report_without_database(tmp_path):
     assert build_report(tmp_path / "none.db", tmp_path / "r") == {"error": "no database"}
+
+
+async def test_fast_scans_reuse_discovery_until_interval(tmp_path, clock):
+    connectors = _connectors()
+    pages = {"n": 0}
+    original = connectors[0].list_markets
+
+    async def counted():
+        pages["n"] += 1
+        async for m in original():
+            yield m
+
+    connectors[0].list_markets = counted
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"discovery_interval_seconds": 300})
+    await scanner.scan_once()
+    calls_after_first = connectors[0].book_calls
+    clock.advance(10)
+    second = await scanner.scan_once()
+    assert pages["n"] == 1  # second scan only re-priced the cached pair
+    assert second["status"] == "complete" and second["approved"] == 1
+    assert connectors[0].book_calls > calls_after_first  # books re-fetched every scan
+    clock.advance(300)
+    await scanner.scan_once()
+    assert pages["n"] == 2
+
+
+async def test_cached_pairs_drop_once_expired(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors(), runtime={"discovery_interval_seconds": 9999})
+    await scanner.scan_once()
+    clock.advance(3 * 3600)  # past both markets' close
+    result = await scanner.scan_once()
+    assert result["approved"] == 0
+
+
+async def test_kalshi_books_come_from_one_request():
+    from polykal.config.settings import KalshiConnCfg
+    from polykal.connectors.kalshi import KalshiConnector
+
+    conn = KalshiConnector(KalshiConnCfg())
+    calls = []
+
+    async def fake(path, params=None):
+        calls.append(path)
+        return {"orderbook_fp": {"yes_dollars": [["0.40", 10]], "no_dollars": [["0.55", 20]]}}
+
+    conn.http.get_json = fake
+    books = await conn.get_order_books(market(Venue.KALSHI, "K", "t"))
+    assert len(calls) == 1
+    assert books[Side.YES].asks[0].price == Decimal("0.45")  # 1 - best NO bid
+    assert books[Side.NO].asks[0].price == Decimal("0.60")   # 1 - best YES bid
+    await conn.close()
+
+
+async def test_live_events_can_be_excluded(tmp_path, clock):
+    from datetime import timedelta
+    from polykal.discovery.service import DiscoveryService
+    from tests.conftest import NOW
+
+    live = market(Venue.KALSHI, "live", "Game", open_time=NOW - timedelta(hours=1))
+    pre = market(Venue.KALSHI, "pre", "Game 2", open_time=NOW + timedelta(hours=1))
+    for flag, expected in ((True, {"live", "pre"}), (False, {"pre"})):
+        s = make_settings(tmp_path, universe={"include_live_events": flag})
+        res = await DiscoveryService(s, [FakeConnector(Venue.KALSHI, [live, pre])], clock).discover()
+        assert {m.market_id for m in res.by_venue[Venue.KALSHI]} == expected

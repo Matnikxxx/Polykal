@@ -1,7 +1,7 @@
 # PolyKal configuration. PAPER TRADING ONLY: there is no live order path.
 # Environment overrides (used by the GitHub workflow inputs):
 #   POLYKAL_DB_PATH, POLYKAL_LOG_LEVEL, POLYKAL_SCAN_INTERVAL_SECONDS,
-#   POLYKAL_MAX_MATCHES_PER_SCAN, POLYKAL_MIN_NET_EDGE_PCT,
+#   POLYKAL_MAX_MATCHES_PER_SCAN, POLYKAL_DISCOVERY_INTERVAL_SECONDS, POLYKAL_MIN_NET_EDGE_PCT,
 #   POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY, POLYKAL_RECOVERY_POLICY
 mode: paper
 
@@ -11,6 +11,7 @@ runtime:
   stop_file: data/STOP               # create this file to stop after the current scan
   log_level: INFO
   log_dir: logs                      # logs/polykal.jsonl (structured) + session.log
+  discovery_interval_seconds: 300    # full market paging + matching; faster scans re-price cached pairs only
   max_matches_per_scan: 250          # approved pairs priced per scan; excess marks the scan partial
   stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 

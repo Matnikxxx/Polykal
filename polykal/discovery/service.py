@@ -77,7 +77,9 @@ class DiscoveryService:
 
         if market.open_time and market.open_time > now:
             if not universe.include_pre_event:
-                return "not_yet_open"
+                return "pre_event_excluded"
+        elif market.open_time and not universe.include_live_events:
+            return "live_event_excluded"
 
         categories = universe.categories
         if isinstance(categories, list) and categories:

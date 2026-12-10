@@ -17,7 +17,7 @@ from .scanner import Scanner
 log = logging.getLogger(__name__)
 
 MAX_SESSION_MINUTES = 330  # GitHub-hosted job limit is 360 minutes
-MIN_SCAN_INTERVAL_SECONDS = 15
+MIN_SCAN_INTERVAL_SECONDS = 2
 
 
 @dataclass
