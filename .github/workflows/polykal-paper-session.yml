@@ -22,9 +22,9 @@ on:
         type: boolean
         default: false
       min_net_edge_pct:
-        description: "Minimum net edge after fees/slippage, as a fraction (0.01 = 1%)."
+        description: "Minimum net edge after fees/slippage, as a fraction (0.005 = 0.5%)."
         required: true
-        default: "0.01"
+        default: "0.005"
       max_capital_per_opportunity:
         description: "Maximum paper dollars committed to one opportunity."
         required: true

@@ -42,7 +42,7 @@ risk:
   recovery_timeout_seconds: 300      # after this, unhedged exposure is force-recovered
 
 arbitrage:
-  min_net_edge_pct: "0.01"           # net profit / required capital; default 1%
+  min_net_edge_pct: "0.005"          # net profit / required capital; default 0.5%
   max_contracts_per_opportunity: 2000
   depth_levels: 20                   # order-book levels examined per side
   slippage_buffer_ticks: 1           # extra ticks per leg reserved as a cost buffer
@@ -67,10 +67,11 @@ fees:
 
 matching:
   strike_tolerance_abs: "0"
-  max_expiry_delta_seconds: 60       # auto-approval requires expiries this close
-  review_expiry_delta_seconds: 300   # up to this: review only; beyond: rejected
+  max_expiry_delta_seconds: 43200    # auto-approval: close times within 12 h
+  review_expiry_delta_seconds: 172800 # up to 48 h: review only; beyond: rejected
+  structural_expiry_delta_seconds: 60 # crypto up/down windows must close within 60 s
   allow_boundary_mismatch: false
-  require_same_resolution_source: true
+  require_same_resolution_source: false # differing sources lower confidence instead of rejecting
   source_equivalence_file: config/source_equivalence.yaml
   manual_mappings_file: config/mappings.yaml   # reviewed mappings (approved / inverted)
   min_auto_confidence: "0.80"
@@ -120,7 +121,7 @@ universe:
   crypto_intervals: ["5m", "15m", "1h", "1d"]
   include_live_events: true
   include_pre_event: true
-  max_time_to_expiry_hours: 240      # discovery window for both venues
+  max_time_to_expiry_hours: 2160     # discovery window for both venues (~90 days)
   exclude_title_keywords: []
   include_sports: true               # sports game markets (moneyline) on both venues
 

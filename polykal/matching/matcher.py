@@ -309,6 +309,7 @@ class MarketMatcher:
         self,
         kalshi: NormalizedMarket,
         polymarket: NormalizedMarket,
+        structural: bool = False,
     ) -> tuple[bool, bool, float | None]:
         right = polymarket.effective_close
         lefts = [t for t in (kalshi.effective_close, kalshi.close_time) if t]
@@ -318,8 +319,14 @@ class MarketMatcher:
             return False, True, None
 
         delta = min(abs((left - right).total_seconds()) for left in lefts)
-        approved = delta <= self.config.max_expiry_delta_seconds
-        review = delta <= self.config.review_expiry_delta_seconds
+        if structural:
+            # Short crypto windows: a few minutes apart is a different contract.
+            limit = review_limit = self.config.structural_expiry_delta_seconds
+        else:
+            limit = self.config.max_expiry_delta_seconds
+            review_limit = self.config.review_expiry_delta_seconds
+        approved = delta <= limit
+        review = delta <= max(review_limit, limit)
         return approved, review, delta
 
     def _strike_check(
@@ -515,17 +522,14 @@ class MarketMatcher:
             )
 
         expiry_approved, expiry_review, expiry_delta = self._expiry_check(
-            kalshi, polymarket
+            kalshi, polymarket, structural
         )
         evidence["expiry_delta_seconds"] = expiry_delta
 
         if expiry_delta is None:
             review.append("Expiry time missing on one venue")
         elif expiry_approved:
-            reasons.append(
-                f"Expiry within {int(expiry_delta)}s "
-                f"(limit {self.config.max_expiry_delta_seconds}s)"
-            )
+            reasons.append(f"Expiry within {int(expiry_delta)}s")
         elif expiry_review:
             review.append(f"Expiry differs by {int(expiry_delta)}s")
         else:
