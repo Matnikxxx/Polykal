@@ -60,7 +60,7 @@ class RiskCfg(_M):
 
 
 class ArbitrageCfg(_M):
-    min_net_edge_pct: Decimal = Decimal("0.01")
+    min_net_edge_pct: Decimal = Decimal("0.005")
     max_contracts_per_opportunity: int = 2000
     depth_levels: int = 20
     slippage_buffer_ticks: int = 1
@@ -99,10 +99,13 @@ class FeesCfg(_M):
 
 class MatchingCfg(_M):
     strike_tolerance_abs: Decimal = Decimal("0")
-    max_expiry_delta_seconds: int = 60
-    review_expiry_delta_seconds: int = 300
+    # Venues list different close times for the same event (hours apart is common).
+    max_expiry_delta_seconds: int = 43200
+    review_expiry_delta_seconds: int = 172800
+    # Crypto up/down windows must line up closely or they are different contracts.
+    structural_expiry_delta_seconds: int = 60
     allow_boundary_mismatch: bool = False
-    require_same_resolution_source: bool = True
+    require_same_resolution_source: bool = False
     source_equivalence_file: str = "config/source_equivalence.yaml"
     manual_mappings_file: str = "config/mappings.yaml"
     min_auto_confidence: Decimal = Decimal("0.80")

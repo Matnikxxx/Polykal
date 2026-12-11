@@ -53,19 +53,38 @@ def test_different_threshold_is_rejected(tmp_path, clock):
     assert any("Numeric terms differ" in r for r in d.reasons)
 
 
-def test_similar_title_with_different_expiry_is_rejected(tmp_path, clock):
-    d = _matcher(tmp_path, clock).compare(
-        _k("Will Bitcoin be above $100,000 on December 31, 2026?"),
-        _p("Will Bitcoin be above $100,000 on December 31, 2026?", close=CLOSE + timedelta(hours=6)),
+def test_expiry_hours_apart_ok_days_apart_rejected(tmp_path, clock):
+    title = "Will Bitcoin be above $100,000 on December 31, 2026?"
+    m = _matcher(tmp_path, clock)
+    near = m.compare(_k(title), _p(title, close=CLOSE + timedelta(hours=6)))
+    assert near.status is MatchStatus.APPROVED
+    far = m.compare(_k(title), _p(title, close=CLOSE + timedelta(days=3)))
+    assert far.status is MatchStatus.REJECTED
+    assert any("Expiry differs" in r for r in far.reasons)
+
+
+def test_crypto_updown_windows_stay_strict(tmp_path, clock):
+    m = _matcher(tmp_path, clock)
+    k = _k("Bitcoin up or down 15 minutes")
+    shifted = m.compare(k, _p("Bitcoin Up or Down - 15 minute", close=CLOSE + timedelta(minutes=15)))
+    assert shifted.status is MatchStatus.REJECTED
+
+
+def test_different_resolution_source_lowers_confidence(tmp_path, clock):
+    title = "Will Bitcoin be above $100,000 on December 31, 2026?"
+    same = _matcher(tmp_path, clock).compare(_k(title), _p(title))
+    diff = _matcher(tmp_path, clock).compare(
+        _k(title, source="https://a.com/x"), _p(title, source="https://b.com/y")
     )
-    assert d.status is MatchStatus.REJECTED
-    assert any("Expiry differs" in r for r in d.reasons)
+    assert diff.status is MatchStatus.APPROVED
+    assert diff.confidence < same.confidence
 
 
-def test_different_resolution_source_is_rejected(tmp_path, clock):
-    d = _matcher(tmp_path, clock).compare(
-        _k("Will Bitcoin be above $100,000 on December 31, 2026?", source="https://a.com/x"),
-        _p("Will Bitcoin be above $100,000 on December 31, 2026?", source="https://b.com/y"),
+def test_different_resolution_source_rejected_when_required(tmp_path, clock):
+    settings = make_settings(tmp_path, matching={"require_same_resolution_source": True})
+    title = "Will Bitcoin be above $100,000 on December 31, 2026?"
+    d = MarketMatcher(settings.matching, clock).compare(
+        _k(title, source="https://a.com/x"), _p(title, source="https://b.com/y")
     )
     assert d.status is MatchStatus.REJECTED
 
