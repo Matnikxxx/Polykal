@@ -14,8 +14,9 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    recorded as **partial**, never complete.
 3. **Matching.** Titles are normalised (numbers, `$100k`, dates, synonyms such as BTC→bitcoin,
    above/below). Only pairs with nearby close times and shared terms are compared. A pair is
-   auto-approved only when numeric terms, years, direction, expiry (≤60 s), strike and
-   resolution source all agree. Opposite wording (above vs below) is flagged as an
+   auto-approved only when numeric terms, years, direction, expiry (≤12 h; crypto up/down
+   ≤60 s) and strike all agree. A different resolution source lowers confidence instead
+   of rejecting (`require_same_resolution_source`). Opposite wording (above vs below) is flagged as an
    *inverted* pair and sent to review. Short-duration crypto up/down markets match
    structurally (same asset, same window length, same close). Sports game winner markets
    match by league, both teams and game date (see *Sports* below). Ambiguous pairs (one
@@ -23,7 +24,7 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
 4. **Pricing.** For each approved pair both directions are priced (YES Poly + NO Kalshi,
    YES Kalshi + NO Poly; YES+YES / NO+NO for inverted pairs) by walking real order-book
    depth with a liquidity haircut. The quantity chosen is the one with the highest net
-   profit that still clears `min_net_edge_pct` (default 1%). Reported per opportunity:
+   profit that still clears `min_net_edge_pct` (default 0.5%). Reported per opportunity:
    combined cost, gross profit, fees, spread, depth slippage, liquidity, net profit, ROI,
    max executable quantity, required capital and remaining exposure.
 5. **Risk.** Every limit below must pass; the rejection reason is stored.
@@ -49,7 +50,7 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    - `discovery_interval_seconds` [300]: how often all markets are re-downloaded and
      re-matched; price scans in between reuse the last match list
    - `collect_samples` [false]: save real sports market samples (see *Sports*)
-   - `min_net_edge_pct` [0.01]
+   - `min_net_edge_pct` [0.005]
    - `max_capital_per_opportunity` [50]
    - `recovery_policy` [auto]: auto | complete | reduce | wait
    - `restore_state` [true]: `false` starts a brand-new paper account
@@ -100,7 +101,7 @@ Pairs the matcher is unsure about are exported to `review_queue.yaml` in the for
 (and `inverted: true` if Kalshi YES equals Polymarket NO), commit, and the next session
 trades it. `approved: false` blocks a pair permanently.
 
-Different resolution sources reject a match. If you have verified two sources settle
+Different resolution sources lower a match's confidence. If you have verified two sources settle
 identically, add the pair to `config/source_equivalence.yaml`.
 
 ## Local use
