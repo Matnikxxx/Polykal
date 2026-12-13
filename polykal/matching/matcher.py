@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,8 @@ from ..core.models import (
 )
 from ..core.money import D
 from .sports import (
-    _KALSHI_GAME, GameInfo, _is_tie, kalshi_game, pair_polarity, polymarket_game, same_teams,
+    GameInfo, _is_tie, kalshi_event, kalshi_game, name_keys, pair_polarity,
+    polymarket_game, same_teams,
 )
 
 
@@ -57,6 +59,12 @@ _SYNONYMS = {
 _ABOVE = ("above", "over", "greater", "exceed", "exceeds", "higher", "more")
 _BELOW = ("below", "under", "less", "lower", "beneath")
 
+# Review reasons that auto_approve_review must not override.
+_KEEP_IN_REVIEW = (
+    "Distinctive terms differ",       # different names/numbers: different bet
+    "More than one game between",     # doubleheader: which game is unknown
+    "Sport is listed in sports.review_sports",
+)
 _TIME_OF_DAY = re.compile(r"\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\bnoon\b|\bmidnight\b", re.I)
 _CRYPTO_ASSETS = {"bitcoin", "ethereum", "solana", "ripple", "dogecoin"}
 
@@ -119,6 +127,15 @@ class ParsedTitle:
     words: set[str] = field(default_factory=set)
 
 
+def _signature(m: NormalizedMarket) -> tuple:
+    """Fields a title-match decision depends on; a change forces re-comparison."""
+    return (
+        m.title, m.effective_close, m.close_time, m.floor_strike, m.cap_strike,
+        m.resolution_source, m.yes_label, m.sports_type, m.status,
+    )
+
+
+@lru_cache(maxsize=300_000)
 def parse_title(value: str | None) -> ParsedTitle:
     """Normalise a market title into comparable structured parts."""
     text = (value or "").casefold().replace("’", "'")
@@ -214,6 +231,11 @@ def _window_seconds(market: NormalizedMarket) -> float | None:
     return None
 
 
+def _fresh(d: MatchDecision) -> MatchDecision:
+    # Only status and reasons change after matching; share the rest.
+    return d.model_copy(update={"reasons": list(d.reasons)})
+
+
 class MarketMatcher:
     # Minimum token overlap before a pair is scored at all.
     prefilter_jaccard = 0.2
@@ -238,6 +260,9 @@ class MarketMatcher:
             config.source_equivalence_file
         )
         self.last_stats: dict[str, int] = {}
+        # Incremental title matching across discoveries (see match_all).
+        self._title_cache: dict[str, tuple[tuple, list[MatchDecision]]] = {}
+        self._poly_sigs: dict[str, tuple] = {}
 
     @staticmethod
     def _read_yaml(path: str) -> dict[str, Any]:
@@ -682,45 +707,82 @@ class MarketMatcher:
         """Pair game markets by participants and date (any sport or league).
         Returns the decisions and the Kalshi market ids handled here."""
         k_events: dict[str, list[NormalizedMarket]] = {}
+        parsed_events: dict[str, tuple] = {}
         for m in kalshi_markets:
             ev = (m.event_id or "").upper()
-            if _KALSHI_GAME.match(ev):
+            if ev not in parsed_events:
+                parsed_events[ev] = kalshi_event(ev)
+            if parsed_events[ev]:
                 k_events.setdefault(ev, []).append(m)
         handled = {m.market_id for ms in k_events.values() for m in ms}
 
+        # Participants come from each game's moneyline event; its spread and
+        # total events share the league base and game code.
+        rosters: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {}
+        for ev, ms in k_events.items():
+            base, kind, _, code = parsed_events[ev]
+            if kind == "moneyline":
+                labels = tuple(dict.fromkeys(
+                    m.yes_label for m in ms if m.yes_label and not _is_tie(m.yes_label)
+                ))
+                rosters[(base, code)] = (labels, any(_is_tie(m.yes_label) for m in ms))
+
         p_events: dict[str, list[tuple[str, GameInfo]]] = {}
-        p_by_date: dict[Any, list[str]] = {}
+        # (date, name key) -> Polymarket games: only those can share a team.
+        p_index: dict[tuple, set[str]] = {}
+        p_us_by_date: dict[Any, set[str]] = {}
         for m in polymarket_markets:
             g = polymarket_game(m)
             if g is None:
                 continue
             key = m.event_id or f"{g.teams}{g.game_date}"
             if key not in p_events:
-                p_by_date.setdefault(g.game_date, []).append(key)
+                for name in g.teams:
+                    for nk in name_keys(name, g.us_league):
+                        p_index.setdefault((g.game_date, nk), set()).add(key)
+                if g.us_league:
+                    p_us_by_date.setdefault(g.game_date, set()).add(key)
             p_events.setdefault(key, []).append((m.market_id, g))
 
         k_games: dict[str, list[tuple[NormalizedMarket, GameInfo]]] = {}
         matched: dict[str, list[str]] = {}
-        usage: dict[str, int] = {}
+        game_of: dict[str, tuple[str, str]] = {}
+        found_by_game: dict[tuple, list[str]] = {}
         for ev, ms in k_events.items():
-            labels = list(dict.fromkeys(
-                m.yes_label for m in ms if m.yes_label and not _is_tie(m.yes_label)
-            ))
-            has_draw = any(_is_tie(m.yes_label) for m in ms)
-            games = [(m, g) for m in ms if (g := kalshi_game(m, tuple(labels), has_draw))]
+            base, _, _, code = parsed_events[ev]
+            roster = rosters.get((base, code))
+            if roster is None:
+                continue
+            labels, has_draw = roster
+            games = [(m, g) for m in ms if (g := kalshi_game(m, labels, has_draw))]
             if not games:
                 continue
             k_games[ev] = games
             k0 = games[0][1]
             found = []
-            for delta in (-1, 0, 1):
-                day = k0.game_date.fromordinal(k0.game_date.toordinal() + delta)
-                for key in p_by_date.get(day, []):
-                    if same_teams(k0, p_events[key][0][1]):
-                        found.append(key)
-            matched[ev] = found
+            # One game's moneyline/spread/total events share the search.
+            game_key = (base, code, k0.teams, k0.game_date)
+            if game_key not in found_by_game:
+                for delta in (-1, 0, 1):
+                    day = k0.game_date.fromordinal(k0.game_date.toordinal() + delta)
+                    candidates = set().union(*(
+                        p_index.get((day, nk), ()) for nk in name_keys(k0.teams[0], k0.us_league)
+                    ))
+                    if not k0.us_league:  # a Polymarket-side US table may still pair them
+                        candidates |= p_us_by_date.get(day, set())
+                    for key in sorted(candidates):
+                        if same_teams(k0, p_events[key][0][1]):
+                            found.append(key)
+                found_by_game[game_key] = found
+            matched[ev] = found_by_game[game_key]
+            game_of[ev] = (base, code)
+        # A Polymarket game claimed by two different Kalshi games is ambiguous
+        # (doubleheader); one game's moneyline/spread/total events are not.
+        claims: dict[str, set[tuple[str, str]]] = {}
+        for ev, found in matched.items():
             for key in found:
-                usage[key] = usage.get(key, 0) + 1
+                claims.setdefault(key, set()).add(game_of[ev])
+        usage = {key: len(games) for key, games in claims.items()}
 
         decisions: list[MatchDecision] = []
         for ev, found in matched.items():
@@ -734,6 +796,49 @@ class MarketMatcher:
                             kalshi, poly_by_id[p_id], games=(kg, pg), ambiguous=ambiguous,
                         ))
         return decisions, handled
+
+    def _title_search(
+        self, kalshi, left, postings, common, close_ts, window, named, manual_ids,
+        parsed_poly, poly_by_id,
+    ) -> tuple[list[MatchDecision], int]:
+        """Compare one Kalshi market with Polymarket markets sharing rare title tokens."""
+        close = kalshi.effective_close or kalshi.close_time
+        # Jaccard >= prefilter needs at least that share of our tokens in
+        # common, so count shared tokens first and only score the rest.
+        shared: dict[str, int] = {}
+        for token in left.tokens:
+            ids = postings.get(token)
+            if ids and token not in common and len(ids) <= self.max_token_postings:
+                for p_id in ids:
+                    shared[p_id] = shared.get(p_id, 0) + 1
+        need = max(1, math.ceil(self.prefilter_jaccard * len(left.tokens)))
+        pool = {p_id for p_id, n in shared.items() if n >= need}
+        if left.asset and left.direction == "updown":
+            pool.update(postings.get(left.asset, ()))  # crypto up/down: structural
+        k_ts = close.timestamp() if close else None
+        candidate_ids = [
+            p_id for p_id in pool
+            if k_ts is None or p_id not in close_ts
+            or abs(close_ts[p_id] - k_ts) <= window
+        ]
+        found: list[MatchDecision] = []
+        compared = 0
+        for p_id in dict.fromkeys(candidate_ids):
+            if p_id in named and p_id not in manual_ids:
+                continue  # named outcomes only pair through the sports path
+            right = parsed_poly[p_id]
+            if p_id not in manual_ids and (
+                _jaccard(left.tokens, right.tokens) < self.prefilter_jaccard
+                and not (left.asset and left.asset == right.asset)
+            ):
+                continue
+            compared += 1
+            found.append(self.compare(kalshi, poly_by_id[p_id], (left, right)))
+        for p_id in manual_ids - set(candidate_ids):
+            if p_id in poly_by_id:
+                compared += 1
+                found.append(self.compare(kalshi, poly_by_id[p_id]))
+        return found, compared
 
     def match_all(
         self,
@@ -769,16 +874,28 @@ class MarketMatcher:
         # Candidate index: Polymarket markets sharing a reasonably rare title
         # token. Scanning every market in the time window does not scale to
         # ~100k markets per venue.
-        postings: dict[str, list[str]] = {}
-        for p_id, parsed in parsed_poly.items():
-            if p_id in named:
-                continue
-            for token in parsed.tokens | ({parsed.asset} if parsed.asset else set()):
-                postings.setdefault(token, []).append(p_id)
+        p_sigs = {m.market_id: _signature(m) for m in polymarket_markets}
+        changed = {p_id for p_id, sig in p_sigs.items() if self._poly_sigs.get(p_id) != sig}
+
+        def index(ids) -> dict[str, list[str]]:
+            out: dict[str, list[str]] = {}
+            for p_id in ids:
+                if p_id in named:
+                    continue
+                parsed = parsed_poly[p_id]
+                for token in parsed.tokens | ({parsed.asset} if parsed.asset else set()):
+                    out.setdefault(token, []).append(p_id)
+            return out
+
+        postings = index(parsed_poly)
+        # Token frequency must come from the full index, not the delta.
+        common = {t for t, ids in postings.items() if len(ids) > self.max_token_postings}
+        delta = {t: ids for t, ids in index(changed).items() if t not in common}
         close_ts = {
             m.market_id: m.effective_close.timestamp()
             for m in polymarket_markets if m.effective_close
         }
+        reused = 0
 
         for kalshi in kalshi_markets:
             manual_ids = set(manual_by_kalshi.get(kalshi.market_id, []))
@@ -791,51 +908,50 @@ class MarketMatcher:
                 continue
 
             left = parse_title(kalshi.title)
-            close = kalshi.effective_close or kalshi.close_time
-            # Jaccard >= prefilter needs at least that share of our tokens in
-            # common, so count shared tokens first and only score the rest.
-            shared: dict[str, int] = {}
-            for token in left.tokens:
-                ids = postings.get(token)
-                if ids and len(ids) <= self.max_token_postings:
-                    for p_id in ids:
-                        shared[p_id] = shared.get(p_id, 0) + 1
-            need = max(1, math.ceil(self.prefilter_jaccard * len(left.tokens)))
-            pool = {p_id for p_id, n in shared.items() if n >= need}
-            if left.asset and left.direction == "updown":
-                pool.update(postings.get(left.asset, ()))  # crypto up/down: structural
-            k_ts = close.timestamp() if close else None
-            candidate_ids = [
-                p_id for p_id in pool
-                if k_ts is None or p_id not in close_ts
-                or abs(close_ts[p_id] - k_ts) <= window
-            ]
-            candidates: list[MatchDecision] = []
-
-            for p_id in dict.fromkeys(candidate_ids):
-                if p_id in named and p_id not in manual_ids:
-                    continue  # named outcomes only pair through the sports path
-                right = parsed_poly[p_id]
-                if p_id not in manual_ids and (
-                    _jaccard(left.tokens, right.tokens) < self.prefilter_jaccard
-                    and not (left.asset and left.asset == right.asset)
-                ):
-                    continue
-                compared += 1
-                candidates.append(
-                    self.compare(kalshi, poly_by_id[p_id], (left, right))
+            k_sig = _signature(kalshi)
+            cached = self._title_cache.get(kalshi.market_id)
+            if cached and cached[0] == k_sig and not manual_ids:
+                # Unchanged Kalshi market: keep earlier results for unchanged
+                # Polymarket markets, compare only against new/changed ones.
+                candidates = [
+                    _fresh(d) for d in cached[1]
+                    if d.polymarket_market_id in poly_by_id
+                    and d.polymarket_market_id not in changed
+                ]
+                found, n = self._title_search(
+                    kalshi, left, delta, set(), close_ts, window, named, manual_ids,
+                    parsed_poly, poly_by_id,
                 )
-
-            for p_id in manual_ids - set(candidate_ids):
-                if p_id in poly_by_id:
-                    compared += 1
-                    candidates.append(self.compare(kalshi, poly_by_id[p_id]))
-
+                reused += 1
+            else:
+                candidates = []
+                found, n = self._title_search(
+                    kalshi, left, postings, common, close_ts, window, named, manual_ids,
+                    parsed_poly, poly_by_id,
+                )
+            compared += n
+            candidates += found
             candidates.sort(
                 key=lambda d: (d.status is MatchStatus.APPROVED, d.confidence),
                 reverse=True,
             )
-            decisions.extend(candidates[: self.max_candidates_per_market])
+            kept = candidates[: self.max_candidates_per_market]
+            self._title_cache[kalshi.market_id] = (k_sig, [_fresh(d) for d in kept])
+            decisions.extend(kept)
+
+        current_k = {m.market_id for m in kalshi_markets}
+        for k_id in set(self._title_cache) - current_k:
+            del self._title_cache[k_id]
+        self._poly_sigs = p_sigs
+
+        if self.config.auto_approve_review:
+            for decision in decisions:
+                if decision.status is not MatchStatus.REVIEW:
+                    continue
+                if any(r.startswith(_KEEP_IN_REVIEW) for r in decision.reasons):
+                    continue  # different bet, ambiguous, or review chosen in config
+                decision.status = MatchStatus.APPROVED
+                decision.reasons.append("Auto-approved from review (matching.auto_approve_review)")
 
         decisions.sort(
             key=lambda decision: (
@@ -873,6 +989,7 @@ class MarketMatcher:
             "kalshi": len(kalshi_markets),
             "polymarket": len(polymarket_markets),
             "pairs_compared": compared,
+            "title_markets_reused": reused,
             "approved": sum(d.status is MatchStatus.APPROVED for d in decisions),
             "review": sum(d.status is MatchStatus.REVIEW for d in decisions),
             "rejected": sum(d.status is MatchStatus.REJECTED for d in decisions),

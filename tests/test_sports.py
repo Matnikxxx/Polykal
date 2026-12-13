@@ -119,7 +119,7 @@ def test_different_date_or_teams_never_pair(tmp_path):
 
 
 def test_review_sports_and_ambiguous_games_go_to_review(tmp_path):
-    decisions = _matcher(tmp_path, review_sports=["KXEPLGAME"]).match_all(
+    decisions = _matcher(tmp_path, review_sports=["KXEPL"]).match_all(
         _epl_kalshi(), _epl_poly()
     )
     assert decisions and all(d.status is MatchStatus.REVIEW for d in decisions)
@@ -135,3 +135,43 @@ def test_game_markets_skip_title_matching(tmp_path):
                   close=KICKOFF)
     decisions = _matcher(tmp_path).match_all([lone], _epl_poly())
     assert not _pairs(decisions)
+
+
+def _nba_game():
+    """Kalshi HOU-CHI moneyline + spread ladder + total ladder, live formats."""
+    from decimal import Decimal
+    code = "26DEC13HOUCHI"
+    ms = [_k(f"KXNBAGAME-{code}", "HOU", "Houston"), _k(f"KXNBAGAME-{code}", "CHI", "Chicago")]
+    for line in ("7.5", "8.5"):
+        m = _k(f"KXNBASPREAD-{code}", f"HOU{line[0]}", f"Houston wins by over {line} points")
+        ms.append(m.model_copy(update={"floor_strike": Decimal(line)}))
+    m = _k(f"KXNBATOTAL-{code}", "251", "Over 250.5 points")
+    ms.append(m.model_copy(update={"floor_strike": Decimal("250.5")}))
+    return ms
+
+
+def _poly_line(pid, kind, outcomes, line):
+    from decimal import Decimal
+    start = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)  # 8pm ET Dec 13
+    m = _p(pid, "pe-hou", ("Rockets", "Bulls"), start, outcomes=outcomes, slug=f"nba-hou-chi-2026-12-13-{pid}")
+    return m.model_copy(update={"sports_type": kind, "line": Decimal(line)})
+
+
+def test_spreads_and_totals_pair_on_same_line_and_side(tmp_path):
+    poly = [
+        _poly_line("sp85", "spreads", ("Rockets", "Bulls"), "-8.5"),   # = Houston by > 8.5
+        _poly_line("sp75b", "spreads", ("Bulls", "Rockets"), "-7.5"),  # Chicago side: no pair
+        _poly_line("ou", "totals", ("Over", "Under"), "250.5"),
+        _poly_line("ou2", "totals", ("Under", "Over"), "250.5"),       # first outcome Under
+        _poly_line("ml", "moneyline", ("Rockets", "Bulls"), "0").model_copy(update={"line": None}),
+    ]
+    decisions = _matcher(tmp_path).match_all(_nba_game(), poly)
+    approved = _pairs(decisions)
+    assert ("KXNBASPREAD-26DEC13HOUCHI-HOU8", "sp85", "same") in approved
+    assert not any(p == "sp75b" for _, p, _ in approved)
+    assert ("KXNBATOTAL-26DEC13HOUCHI-251", "ou", "same") in approved
+    assert ("KXNBAGAME-26DEC13HOUCHI-HOU", "ml", "same") in approved
+    inverted = [d for d in decisions if d.polymarket_market_id == "ou2"]
+    assert inverted and inverted[0].polarity == "inverted"
+    # The 7.5 Kalshi rung has no Polymarket line on that side.
+    assert not any(k.endswith("HOU7") for k, _, _ in approved)

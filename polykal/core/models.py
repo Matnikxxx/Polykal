@@ -79,6 +79,7 @@ class NormalizedMarket(Base):
     game_start: datetime | None = None
     participants: list[str] = Field(default_factory=list)
     group_label: str | None = None
+    line: Decimal | None = None  # spread / total line (Polymarket "line")
     fetched_at: datetime
 
     @property

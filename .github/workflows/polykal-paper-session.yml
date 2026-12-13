@@ -16,7 +16,7 @@ on:
       discovery_interval_seconds:
         description: "Seconds between full market discovery + matching (price scans reuse the result in between)."
         required: true
-        default: "300"
+        default: "30"
       collect_samples:
         description: "Before the session, save real sports market samples to reports/samples/ (diagnostic)."
         type: boolean

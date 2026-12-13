@@ -86,6 +86,7 @@ class Scanner:
         self.last_scan: dict[str, Any] = {}
         self._universe: dict[str, Any] | None = None
         self._discovered_at = None
+        self._match_state: dict[str, tuple] = {}  # last saved status per match_id
         self._refresh_task: asyncio.Task | None = None
 
     # ----- control ------------------------------------------------------
@@ -293,15 +294,22 @@ class Scanner:
         self._check_stop()
         # Persist only markets that take part in a match: the full universe
         # (~150k markets) would bloat the saved state.
+        # Refreshes run every few seconds: write and log only what changed.
+        state = {
+            d.match_id: (d.status, d.polarity, str(d.confidence), tuple(d.reasons))
+            for d in decisions
+        }
+        changed = [d for d in decisions if self._match_state.get(d.match_id) != state[d.match_id]]
+        self._match_state = state
         matched = {
             key
-            for d in decisions if d.status is not MatchStatus.REJECTED
+            for d in changed if d.status is not MatchStatus.REJECTED
             for key in ((Venue.KALSHI, d.kalshi_market_id),
                         (Venue.POLYMARKET, d.polymarket_market_id))
         }
         self.repository.upsert_markets([self.markets[k] for k in matched if k in self.markets])
-        self.repository.save_matches(decisions)
-        for decision in decisions:
+        self.repository.save_matches(changed)
+        for decision in changed:
             if decision.status is not MatchStatus.REJECTED:
                 log_event(
                     log, logging.INFO,

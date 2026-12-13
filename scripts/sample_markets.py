@@ -22,7 +22,7 @@ from polykal.core.clock import SystemClock  # noqa: E402
 from polykal.core.models import Venue  # noqa: E402
 from polykal.discovery.service import DiscoveryService  # noqa: E402
 from polykal.matching.matcher import MarketMatcher  # noqa: E402
-from polykal.matching.sports import _KALSHI_GAME, polymarket_game  # noqa: E402
+from polykal.matching.sports import kalshi_event, polymarket_game  # noqa: E402
 
 OUT = Path("reports/samples")
 RAW_LIMIT = 20
@@ -65,10 +65,10 @@ async def main() -> int:
     k_markets = result.by_venue[Venue.KALSHI]
     p_markets = result.by_venue[Venue.POLYMARKET]
     k_game_events = {
-        m.event_id for m in k_markets if _KALSHI_GAME.match((m.event_id or "").upper())
+        m.event_id for m in k_markets if kalshi_event(m.event_id)
     }
     p_games = {m.market_id: polymarket_game(m) for m in p_markets}
-    p_moneyline = [m for m in p_markets if m.sports_type == "moneyline"]
+    p_moneyline = [m for m in p_markets if m.sports_type in ("moneyline", "spreads", "totals")]
 
     matcher = MarketMatcher(settings.matching, clock, settings.sports)
     started = time.monotonic()

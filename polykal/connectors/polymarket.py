@@ -15,7 +15,7 @@ from ..core.models import (
 )
 from ..core.errors import ConnectorError
 from ..core.money import D
-from .base import MarketDataConnector
+from .base import MarketDataConnector, time_slices
 from .http import ReadOnlyHttpClient
 
 log = logging.getLogger(__name__)
@@ -23,20 +23,6 @@ log = logging.getLogger(__name__)
 WINDOW_HOURS = 240
 PREFETCH_TTL = 5.0  # seconds a batch-fetched book may be used
 PAGE_SIZE = 500  # events per /events/keyset page (markets come nested)
-
-# Multi-outcome / live-prop markets that have no clean binary equivalent on
-# the other venue. Centrally editable: add or remove phrases here.
-_SPORTS_PROP_MARKERS = (
-    "exact margin", "points o/u", "o/u ", "margin of victory",
-    "to score", "player props", "anytime", "first td", "spread",
-    "winning margin", "race to", "double chance", "both teams",
-)
-
-
-def _is_sports_prop(title: str) -> bool:
-    low = title.lower()
-    return any(marker in low for marker in _SPORTS_PROP_MARKERS)
-
 
 def _decode_list(value: Any) -> list[Any]:
     if isinstance(value, list):
@@ -172,6 +158,7 @@ class PolymarketConnector(MarketDataConnector):
             game_start=parse_ts(raw.get("gameStartTime")) if sports_type else None,
             participants=teams if sports_type else [],
             group_label=raw.get("groupItemTitle") or None,
+            line=_optional_decimal(raw.get("line")) if sports_type else None,
             open_time=parse_ts(raw.get("startDate")),
             close_time=end_ts,
             expiration_time=end_ts,
@@ -187,25 +174,49 @@ class PolymarketConnector(MarketDataConnector):
     async def list_markets(self) -> AsyncIterator[NormalizedMarket]:
         """Pages /events/keyset (500 events per page, markets nested) so the
         whole universe fits in max_pages, and sports markets keep their event
-        context (teams, kickoff)."""
+        context (teams, kickoff). Close-time slices are paged concurrently."""
         now = datetime.now(timezone.utc)
         stats: dict[str, Any] = {
-            "raw": 0, "no_tokens": 0, "excluded_props": 0, "not_accepting": 0,
+            "raw": 0, "no_tokens": 0, "not_accepting": 0,
             "stale_games": 0, "yielded": 0, "pages": 0, "events": 0,
-            "complete": False, "truncated": False,
+            "slices": 0, "complete": False, "truncated": False,
         }
         self.last_stats = stats
-        after_cursor: str | None = None
-        truncated = False
-        page_size = max(1, min(self.config.page_limit, PAGE_SIZE))
+        slices = time_slices(now, self.window_hours)
+        stats["slices"] = len(slices)
+        results = await asyncio.gather(
+            *(self._list_slice(lo, hi, now, stats) for lo, hi in slices)
+        )
+        stats["complete"] = all(complete for _, complete in results)
+        stats["truncated"] = not stats["complete"]
         seen: set[str] = set()
+        for markets, _ in results:
+            for market in markets:
+                if market.market_id in seen:
+                    continue  # slice edges overlap
+                seen.add(market.market_id)
+                stats["yielded"] += 1
+                yield market
+        log.info(
+            "Polymarket fetch: slices=%d pages=%d events=%d raw=%d usable=%d "
+            "no_yes_no_tokens=%d stale_games=%d not_accepting=%d%s",
+            stats["slices"], stats["pages"], stats["events"], stats["raw"],
+            stats["yielded"], stats["no_tokens"], stats["stale_games"],
+            stats["not_accepting"], " TRUNCATED at max_pages" if stats["truncated"] else "",
+        )
 
-        for page in range(self.config.max_pages):
+    async def _list_slice(
+        self, lo: datetime, hi: datetime, now: datetime, stats: dict[str, Any]
+    ) -> tuple[list[NormalizedMarket], bool]:
+        out: list[NormalizedMarket] = []
+        after_cursor: str | None = None
+        page_size = max(1, min(self.config.page_limit, PAGE_SIZE))
+        for _ in range(self.config.max_pages):
             params: dict[str, Any] = {
                 "limit": page_size,
                 "closed": "false",
-                "end_date_min": _iso_z(now),
-                "end_date_max": _iso_z(now + timedelta(hours=self.window_hours)),
+                "end_date_min": _iso_z(lo),
+                "end_date_max": _iso_z(hi),
             }
             if after_cursor:
                 params["after_cursor"] = after_cursor
@@ -216,10 +227,8 @@ class PolymarketConnector(MarketDataConnector):
                 if isinstance(data, dict)
                 else (data if isinstance(data, list) else [])
             )
-
             if not events:
-                stats["complete"] = True
-                break
+                return out, True
 
             stats["pages"] += 1
             for event in events:
@@ -231,17 +240,10 @@ class PolymarketConnector(MarketDataConnector):
                         continue
                     stats["raw"] += 1
                     market = self._normalise_market(raw, event)
-                    if not market.market_id or market.market_id in seen:
+                    if not market.market_id:
                         continue
-                    seen.add(market.market_id)
                     if not (market.yes_token and market.no_token):
                         stats["no_tokens"] += 1
-                        continue
-                    if market.sports_type and market.sports_type != "moneyline":
-                        stats["excluded_props"] += 1  # spreads, totals, props
-                        continue
-                    if not market.sports_type and _is_sports_prop(market.title):
-                        stats["excluded_props"] += 1
                         continue
                     if market.game_start and market.game_start < now - timedelta(hours=12):
                         stats["stale_games"] += 1  # finished game left open
@@ -249,30 +251,17 @@ class PolymarketConnector(MarketDataConnector):
                     if not market.accepting_orders:
                         stats["not_accepting"] += 1
                         continue
-                    stats["yielded"] += 1
-                    yield market
+                    out.append(market)
 
             next_cursor = data.get("next_cursor") if isinstance(data, dict) else None
             if not next_cursor:
-                stats["complete"] = True
-                break
+                return out, True
             if next_cursor == after_cursor:
                 raise ConnectorError(
                     self.venue.value, "Pagination cursor did not advance"
                 )
             after_cursor = next_cursor
-
-            if page == self.config.max_pages - 1:
-                truncated = True
-
-        stats["truncated"] = truncated
-        log.info(
-            "Polymarket fetch: pages=%d events=%d raw=%d usable=%d "
-            "no_yes_no_tokens=%d props=%d stale_games=%d not_accepting=%d%s",
-            stats["pages"], stats["events"], stats["raw"], stats["yielded"],
-            stats["no_tokens"], stats["excluded_props"], stats["stale_games"],
-            stats["not_accepting"], " TRUNCATED at max_pages" if truncated else "",
-        )
+        return out, False
 
     @staticmethod
     def _parse_levels(raw_levels: Any) -> list[BookLevel]:

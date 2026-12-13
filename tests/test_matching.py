@@ -169,3 +169,48 @@ def test_match_all_blocks_far_apart_markets_and_resolves_ambiguity(tmp_path, clo
     assert statuses == ["approved", "review"]
     review = next(d for d in decisions if d.status is MatchStatus.REVIEW)
     assert any("ambiguous" in r for r in review.reasons)
+
+
+def test_review_pairs_auto_approved_unless_titles_differ(tmp_path, clock):
+    m = _matcher(tmp_path, clock)
+    title = "Will Gavin Newsom announce a 2028 presidential run by December 31, 2026?"
+    # 30 h apart: review band (12-48 h) -> auto-approved by default.
+    k, p = _k(title), _p(title, close=CLOSE + timedelta(hours=30))
+    [d] = m.match_all([k], [p])
+    assert d.status is MatchStatus.APPROVED
+    assert any("Auto-approved" in r for r in d.reasons)
+    off = make_settings(tmp_path, matching={"auto_approve_review": False})
+    [d] = MarketMatcher(off.matching, clock).match_all([k], [p])
+    assert d.status is MatchStatus.REVIEW
+    names = m.match_all(
+        [_k("Will Gavin Newsom win the 2028 Democratic nomination?")],
+        [_p("Will Pete Buttigieg win the 2028 Democratic nomination?")],
+    )
+    assert all(x.status is not MatchStatus.APPROVED for x in names)
+
+
+def test_incremental_matching_reuses_results_and_finds_new_markets(tmp_path, clock):
+    m = _matcher(tmp_path, clock)
+    title = "Will Gavin Newsom announce a 2028 presidential run by December 31, 2026?"
+    other = "Will the Federal Reserve cut rates at the January 2027 meeting?"
+    k1, k2 = _k(title, id="K1"), _k(other, id="K2")
+    p1 = _p(title, id="P1")
+    first = {(d.kalshi_market_id, d.polymarket_market_id, d.status) for d in m.match_all([k1, k2], [p1])}
+    assert ("K1", "P1", MatchStatus.APPROVED) in first
+
+    again = m.match_all([k1, k2], [p1])
+    assert m.last_stats["pairs_compared"] == 0  # nothing new: all reused
+    assert {(d.kalshi_market_id, d.polymarket_market_id, d.status) for d in again} == first
+
+    p2 = _p(other, id="P2")  # new Polymarket market: compared against cached Kalshi
+    third = m.match_all([k1, k2], [p1, p2])
+    assert m.last_stats["pairs_compared"] == 1
+    assert ("K2", "P2", MatchStatus.APPROVED) in {
+        (d.kalshi_market_id, d.polymarket_market_id, d.status) for d in third
+    }
+    # A changed Kalshi market is matched from scratch.
+    k1b = k1.model_copy(update={"title": other})
+    fourth = m.match_all([k1b, k2], [p1, p2])
+    assert ("K1", "P1", MatchStatus.APPROVED) not in {
+        (d.kalshi_market_id, d.polymarket_market_id, d.status) for d in fourth
+    }

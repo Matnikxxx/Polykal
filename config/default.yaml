@@ -11,7 +11,7 @@ runtime:
   stop_file: data/STOP               # create this file to stop after the current scan
   log_level: INFO
   log_dir: logs                      # logs/polykal.jsonl (structured) + session.log
-  discovery_interval_seconds: 300    # full market paging + matching; faster scans re-price cached pairs only
+  discovery_interval_seconds: 30     # re-read markets + re-match in the background (~15 s); scans re-price cached pairs
   max_matches_per_scan: 3000         # approved pairs priced per scan; excess marks the scan partial
   stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 
@@ -77,6 +77,7 @@ matching:
   manual_mappings_file: config/mappings.yaml   # reviewed mappings (approved / inverted)
   min_auto_confidence: "0.80"
   title_similarity_review_threshold: "0.86"
+  auto_approve_review: true          # trade review pairs too; differing names/numbers and ambiguous pairs stay in review
 
 execution:
   mode: automatic
@@ -106,6 +107,7 @@ connectors:
     requests_per_second: 15
     timeout_seconds: 12
     max_retries: 4
+    full_refresh_seconds: 600        # full re-read; in between only new markets (~1 s)
   polymarket:
     gamma_url: https://gamma-api.polymarket.com
     clob_url: https://clob.polymarket.com
@@ -129,6 +131,6 @@ universe:
 sports:
   # Game winner markets in every sport/league both venues list are matched by
   # participants + date and auto-approved. List sports here to force review,
-  # e.g. [KXNFLGAME, nfl] (Kalshi series or Polymarket league prefix).
+  # e.g. [KXNFL, nfl] (Kalshi league base or Polymarket league prefix).
   review_sports: []
   trust_official_results: true       # league result decides both venues; source URLs may differ

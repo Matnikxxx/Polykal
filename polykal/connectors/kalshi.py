@@ -4,7 +4,7 @@ import asyncio
 import time
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, AsyncIterator
 
@@ -15,7 +15,7 @@ from ..core.models import (
 )
 from ..core.errors import ConnectorError
 from ..core.money import D
-from .base import MarketDataConnector
+from .base import MarketDataConnector, time_slices
 from .http import ReadOnlyHttpClient
 
 log = logging.getLogger(__name__)
@@ -88,6 +88,12 @@ class KalshiConnector(MarketDataConnector):
         self.include_sports = include_sports
         # Batch-fetched books, consumed once and only while fresh.
         self._prefetched: dict[str, tuple[float, dict[str, Any]]] = {}
+        # Last full read: Kalshi throttles hard (~3 big pages/s), so between full
+        # reads only markets created since the previous read are fetched.
+        self._known: dict[str, NormalizedMarket] | None = None
+        self._known_complete = False
+        self._last_full = 0.0
+        self._read_from: datetime | None = None
         self.last_stats: dict[str, Any] = {}
         self.http = ReadOnlyHttpClient(
             venue=self.venue.value,
@@ -132,22 +138,76 @@ class KalshiConnector(MarketDataConnector):
         )
 
     async def list_markets(self) -> AsyncIterator[NormalizedMarket]:
-        cursor: str | None = None
         stats: dict[str, Any] = {
             "pages": 0, "raw": 0, "yielded": 0, "excluded_sports": 0,
-            "invalid": 0, "complete": False, "truncated": False,
+            "invalid": 0, "slices": 0, "complete": False, "truncated": False,
+            "mode": "full", "new": 0,
         }
         self.last_stats = stats
+        now = datetime.now(timezone.utc)
+        full_due = (
+            self._known is None
+            or time.monotonic() - self._last_full >= self.config.full_refresh_seconds
+        )
+        if full_due:
+            slices = time_slices(now, self.window_hours)
+            stats["slices"] = len(slices)
+            results = await asyncio.gather(
+                *(self._list_slice({"min_close_ts": int(lo.timestamp()),
+                                    "max_close_ts": int(hi.timestamp())}, stats)
+                  for lo, hi in slices)
+            )
+            known: dict[str, NormalizedMarket] = {}
+            for markets, _ in results:
+                for market in markets:
+                    known.setdefault(market.market_id, market)  # slice edges overlap
+            self._known = known
+            self._known_complete = all(complete for _, complete in results)
+            self._last_full = time.monotonic()
+        else:
+            stats["mode"] = "incremental"
+            # Created-time and close-time filters cannot be combined: filter here.
+            since = self._read_from - timedelta(minutes=2)
+            fresh, complete = await self._list_slice(
+                {"min_created_ts": int(since.timestamp())}, stats
+            )
+            horizon = now + timedelta(hours=self.window_hours)
+            for market in fresh:
+                close = market.close_time  # same field the full read filters on
+                if close is not None and now <= close <= horizon:
+                    stats["new"] += market.market_id not in self._known
+                    self._known[market.market_id] = market
+            self._known_complete = self._known_complete and complete
+        self._read_from = now
+        # Drop markets whose close time has passed since the last full read.
+        for market_id in [
+            k for k, m in self._known.items()
+            if (m.close_time or now) < now
+        ]:
+            del self._known[market_id]
 
-        for page in range(self.config.max_pages):
-            now_ts = int(datetime.now(timezone.utc).timestamp())
+        stats["complete"] = self._known_complete
+        stats["truncated"] = not self._known_complete
+        if stats["truncated"]:
+            log.warning(
+                "Kalshi discovery stopped at max_pages=%d; more markets exist",
+                self.config.max_pages,
+            )
+        for market in list(self._known.values()):
+            stats["yielded"] += 1
+            yield market
+
+    async def _list_slice(
+        self, window: dict[str, int], stats: dict[str, Any]
+    ) -> tuple[list[NormalizedMarket], bool]:
+        out: list[NormalizedMarket] = []
+        cursor: str | None = None
+        for _ in range(self.config.max_pages):
             params: dict[str, Any] = {
                 "limit": self.config.page_limit,
                 "status": "open",
                 "mve_filter": "exclude",  # skip ~40k multi-leg parlay markets
-                "min_close_ts": now_ts,
-                "max_close_ts": now_ts + self.window_hours * 3600,
-                "mve_filter": "exclude",
+                **window,
             }
             if cursor:
                 params["cursor"] = cursor
@@ -157,10 +217,9 @@ class KalshiConnector(MarketDataConnector):
                 data.get("markets", []), list
             ):
                 raise ConnectorError(self.venue.value, "Unexpected /markets payload")
-            markets = data.get("markets") or []
             stats["pages"] += 1
 
-            for raw in markets:
+            for raw in data.get("markets") or []:
                 stats["raw"] += 1
                 if not isinstance(raw, dict):
                     stats["invalid"] += 1
@@ -172,24 +231,17 @@ class KalshiConnector(MarketDataConnector):
                 if not self.include_sports and _is_sports_series(market.market_id):
                     stats["excluded_sports"] += 1
                     continue
-                stats["yielded"] += 1
-                yield market
+                out.append(market)
 
             next_cursor = data.get("cursor")
             if not next_cursor:
-                stats["complete"] = True
-                break
+                return out, True
             if next_cursor == cursor:
                 raise ConnectorError(
                     self.venue.value, "Pagination cursor did not advance"
                 )
             cursor = str(next_cursor)
-        else:
-            stats["truncated"] = True
-            log.warning(
-                "Kalshi discovery stopped at max_pages=%d; more markets exist",
-                self.config.max_pages,
-            )
+        return out, False
 
     @staticmethod
     def _parse_levels(raw_levels: Any) -> list[BookLevel]:

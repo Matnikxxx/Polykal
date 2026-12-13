@@ -25,7 +25,7 @@ class RuntimeCfg(_M):
     max_matches_per_scan: int = 3000
     # Full market paging + matching runs this often; faster scans only
     # re-price the cached approved pairs.
-    discovery_interval_seconds: int = 300
+    discovery_interval_seconds: int = 30
     # Seconds a stop request waits for the in-flight scan before cancelling it.
     stop_grace_seconds: float = 5.0
 
@@ -112,6 +112,9 @@ class MatchingCfg(_M):
     manual_mappings_file: str = "config/mappings.yaml"
     min_auto_confidence: Decimal = Decimal("0.80")
     title_similarity_review_threshold: Decimal = Decimal("0.86")
+    # Trade "review" pairs automatically too (owner's choice). Pairs whose
+    # titles differ in names/numbers, or that are ambiguous, stay in review.
+    auto_approve_review: bool = True
 
 
 class ExecutionCfg(_M):
@@ -149,6 +152,7 @@ class KalshiConnCfg(_M):
     requests_per_second: float = 15
     timeout_seconds: float = 12
     max_retries: int = 4
+    full_refresh_seconds: float = 600  # in between, only newly created markets are read
 
 
 class PolyConnCfg(_M):
@@ -180,7 +184,7 @@ class UniverseCfg(_M):
 
 class SportsCfg(_M):
     # Every matched game is auto-approved except these sports (Kalshi series
-    # like KXNFLGAME, or Polymarket league prefixes like nfl), which go to review.
+    # base like KXNFL, or Polymarket league prefix like nfl), which go to review.
     review_sports: list[str] = Field(default_factory=list)
     # Sports settle on the official league result, so differing source URLs
     # on the two venues do not block a sports match.

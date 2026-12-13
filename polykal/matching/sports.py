@@ -18,6 +18,7 @@ import unicodedata
 from functools import lru_cache
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from ..core.models import NormalizedMarket, Venue
@@ -242,9 +243,14 @@ def team_by_label(label: str | None, league: str) -> Team | None:
 
 
 TIE = "TIE"
-_US_TABLE_SERIES = {"KXNBAGAME": "NBA", "KXNFLGAME": "NFL", "KXMLBGAME": "MLB", "KXNHLGAME": "NHL"}
+_US_TABLE_SERIES = {"KXNBA": "NBA", "KXNFL": "NFL", "KXMLB": "MLB", "KXNHL": "NHL"}
 _POLY_US = {"nba": "NBA", "nfl": "NFL", "mlb": "MLB", "nhl": "NHL"}
-_KALSHI_GAME = re.compile(r"^(KX[A-Z0-9]*?(?:GAME|MATCH))-(\d{2})([A-Z]{3})(\d{2})")
+# KXNBAGAME-26DEC16LACCHA / KXNBASPREAD-26DEC13HOUCHI / KXEPLTOTAL-26DEC19LFCTOT:
+# base (league), kind, date, and a game code shared by a game's events.
+KALSHI_EVENT = re.compile(r"^(KX[A-Z0-9]*?)(GAME|MATCH|SPREAD|TOTAL)-(\d{2})([A-Z]{3})(\d{2})(\w*)$")
+_KINDS = {"GAME": "moneyline", "MATCH": "moneyline", "SPREAD": "spread", "TOTAL": "total"}
+_POLY_KINDS = {"moneyline": "moneyline", "spreads": "spread", "totals": "total"}
+OVER, UNDER = "OVER", "UNDER"
 _MONTHS = {m: i for i, m in enumerate(
     ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1
 )}
@@ -267,13 +273,16 @@ class GameInfo:
     sport: str                 # Kalshi series or Polymarket league prefix
     teams: tuple[str, str]     # participants as the venue writes them
     game_date: date
-    yes: str                   # participant whose win pays YES, or TIE
+    yes: str                   # what pays YES: a participant, TIE, OVER or UNDER
     two_way: bool              # one market, outcomes = the two teams (YES = teams[0] side)
     has_draw: bool             # a draw is a possible result
     us_league: str | None = None
+    kind: str = "moneyline"    # moneyline | spread (yes wins by > line) | total (vs line)
+    line: Decimal | None = None
 
     def __repr__(self) -> str:
-        return (f"{self.sport} {self.teams[0]} vs {self.teams[1]} {self.game_date} "
+        line = f" {self.kind} {self.line}" if self.kind != "moneyline" else ""
+        return (f"{self.sport} {self.teams[0]} vs {self.teams[1]} {self.game_date}{line} "
                 f"YES={self.yes}{' 3-way' if self.has_draw else ''}")
 
 
@@ -316,32 +325,75 @@ def names_match(a: str, b: str, us_league: str | None = None) -> bool:
     return False
 
 
+@lru_cache(maxsize=200_000)
+def name_keys(name: str, us_league: str | None = None) -> frozenset:
+    """Index keys: names_match(a, b) implies name_keys(a) & name_keys(b) when
+    both use the same league (shared token prefix, or the same US team)."""
+    keys: set = {t[:3] for t in name_tokens(name)}
+    if us_league and (team := team_by_label(name, us_league)):
+        keys.add(("us", team.key))
+    return frozenset(keys)
+
+
+def kalshi_event(event_id: str | None) -> tuple[str, str, date, str] | None:
+    """(league base, kind, date, game code) for a Kalshi game/spread/total event."""
+    match = KALSHI_EVENT.match((event_id or "").upper())
+    if not match:
+        return None
+    base, kind, yy, mon, dd, code = match.groups()
+    if mon not in _MONTHS or any(tag in base + kind for tag in _NOT_MONEYLINE):
+        return None
+    return base, _KINDS[kind], date(2000 + int(yy), _MONTHS[mon], int(dd)), f"{yy}{mon}{dd}{code}"
+
+
 def kalshi_game(market: NormalizedMarket, participants: tuple[str, ...], has_draw: bool) -> GameInfo | None:
-    """participants: the event's non-tie outcome labels (its sibling markets)."""
-    ticker = (market.event_id or market.market_id or "").upper()
-    match = _KALSHI_GAME.match(ticker)
-    if not match or len(participants) != 2:
+    """participants: the game's two outcome labels (from its moneyline event)."""
+    parsed = kalshi_event(market.event_id or market.market_id)
+    if not parsed or len(participants) != 2:
         return None
-    series, yy, mon, dd = match.groups()
-    if mon not in _MONTHS or any(tag in series for tag in _NOT_MONEYLINE):
+    base, kind, game_date, _ = parsed
+    us = _US_TABLE_SERIES.get(base)
+    teams = (participants[0], participants[1])
+    label = market.yes_label or ""
+    if kind == "moneyline":
+        yes = TIE if _is_tie(label) else (label or None)
+        if yes is None or (yes != TIE and yes not in participants):
+            return None
+        return GameInfo(base, teams, game_date, yes, False, has_draw, us)
+    if market.floor_strike is None:
         return None
-    yes = TIE if _is_tie(market.yes_label) else market.yes_label
-    if yes is None or (yes != TIE and yes not in participants):
+    if kind == "spread":  # "Houston wins by over 8.5 points"
+        team = re.split(r"\s+wins\s+by", label, maxsplit=1, flags=re.I)[0]
+        yes = next((t for t in teams if names_match(team, t, us)), None)
+    else:  # "Over 252.5 points"
+        yes = OVER if label.strip().casefold().startswith("over") else None
+    if yes is None:
         return None
-    return GameInfo(
-        series, (participants[0], participants[1]),
-        date(2000 + int(yy), _MONTHS[mon], int(dd)), yes, False, has_draw,
-        _US_TABLE_SERIES.get(series),
-    )
+    return GameInfo(base, teams, game_date, yes, False, False, us, kind, market.floor_strike)
 
 
 def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
-    if market.sports_type != "moneyline" or len(market.participants) != 2 or not market.game_start:
+    kind = _POLY_KINDS.get(market.sports_type or "")
+    if kind is None or len(market.participants) != 2 or not market.game_start:
         return None
     teams = (market.participants[0], market.participants[1])
     sport = (market.slug or "").split("-", 1)[0]
     us = _POLY_US.get(sport)
     game_date = market.game_start.astimezone(EASTERN).date()
+    if kind == "spread":
+        # "Spread: Hornets (-2.5)", outcomes [Hornets, Bulls]: Hornets win by > 2.5.
+        if market.line is None or market.line >= 0 or not market.yes_label:
+            return None  # an underdog "+line" has no Kalshi equivalent
+        yes = next((t for t in teams if names_match(market.yes_label, t, us)), None)
+        if yes is None:
+            return None
+        return GameInfo(sport, teams, game_date, yes, True, False, us, kind, -market.line)
+    if kind == "total":
+        first = (market.yes_label or "").strip().casefold()
+        yes = OVER if first == "over" else UNDER if first == "under" else None
+        if yes is None or market.line is None:
+            return None
+        return GameInfo(sport, teams, game_date, yes, True, False, us, kind, market.line)
     if market.yes_label:  # named outcomes: team vs team, YES = first outcome
         yes = next((t for t in teams if names_match(market.yes_label, t, us)), None)
         if yes is None:
@@ -370,9 +422,20 @@ def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
         return None, f"Different game dates: {k.game_date} vs {p.game_date}"
     if not same_teams(k, p):
         return None, f"Different participants: {k.teams} vs {p.teams}"
+    if k.kind != p.kind:
+        return None, f"Different market types: {k.kind} vs {p.kind}"
+    us = k.us_league or p.us_league
+    if k.kind != "moneyline":
+        if k.line != p.line:
+            return None, f"Different lines: {k.line} vs {p.line}"
+        if k.kind == "total":
+            pol = "same" if k.yes == p.yes else "inverted"
+            return pol, f"Kalshi YES = {k.yes} {k.line}; Polymarket first outcome = {p.yes} {p.line}"
+        if names_match(k.yes, p.yes, us):
+            return "same", f"Both pay YES if {k.yes} wins by more than {k.line}"
+        return None, f"Different spread sides: {k.yes} vs {p.yes}"
     if k.has_draw != p.has_draw:
         return None, "One venue offers a draw, the other does not (settlement differs)"
-    us = k.us_league or p.us_league
     if k.yes == TIE or p.yes == TIE:
         return ("same", "Both pay YES on a draw") if k.yes == p.yes else (
             None, "Draw market vs team market")
