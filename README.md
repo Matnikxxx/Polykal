@@ -79,6 +79,10 @@ Measured live (December 2026, about 109k Kalshi and 80k Polymarket markets):
 | Read Kalshi | 30–55 s | about 2 s |
 | Read Polymarket | about 13 s | about 13 s |
 | Match | about 30–40 s | about 3 s |
+| Price every approved pair (about 1,550 pairs) | 6–10 s | 6–10 s |
+
+The first scan comes about 1 minute after start. In a 6-minute live paper session a scan
+started every 11–15 s.
 
 - **Discovery** reads every open market in parallel time slices (by close time): Kalshi
   `/markets` with parlays excluded, Polymarket `/events/keyset` with 500 events per page.
