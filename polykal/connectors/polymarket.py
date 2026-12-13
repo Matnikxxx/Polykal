@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -19,7 +21,8 @@ from .http import ReadOnlyHttpClient
 log = logging.getLogger(__name__)
 
 WINDOW_HOURS = 240
-PAGE_SIZE = 100
+PREFETCH_TTL = 5.0  # seconds a batch-fetched book may be used
+PAGE_SIZE = 500  # events per /events/keyset page (markets come nested)
 
 # Multi-outcome / live-prop markets that have no clean binary equivalent on
 # the other venue. Centrally editable: add or remove phrases here.
@@ -89,6 +92,8 @@ class PolymarketConnector(MarketDataConnector):
         self.config = config
         self.window_hours = window_hours
         self.include_sports = include_sports
+        # Batch-fetched books, consumed once and only while fresh.
+        self._prefetched: dict[str, tuple[float, dict[str, Any]]] = {}
         self.gamma = ReadOnlyHttpClient(
             venue="polymarket-gamma",
             base_url=config.gamma_url,
@@ -105,7 +110,9 @@ class PolymarketConnector(MarketDataConnector):
         )
         self.last_stats: dict[str, Any] = {}
 
-    def _normalise_market(self, raw: dict[str, Any]) -> NormalizedMarket:
+    def _normalise_market(
+        self, raw: dict[str, Any], event: dict[str, Any] | None = None
+    ) -> NormalizedMarket:
         outcomes = _decode_list(raw.get("outcomes"))
         token_ids = _decode_list(raw.get("clobTokenIds"))
         closed = bool(raw.get("closed"))
@@ -117,7 +124,7 @@ class PolymarketConnector(MarketDataConnector):
         condition_id = str(raw.get("conditionId") or raw.get("id") or "")
 
         category = raw.get("category")
-        events = raw.get("events") or []
+        events = raw.get("events") or ([event] if event else [])
         if not category and events and isinstance(events[0], dict):
             category = events[0].get("category")
 
@@ -126,6 +133,11 @@ class PolymarketConnector(MarketDataConnector):
         no_token = _find_token(outcomes, token_ids, "no")
         yes_label = no_label = None
         labels = [str(o).strip() for o in outcomes]
+        sports_type = raw.get("sportsMarketType") or None
+        teams = [
+            str(t.get("name")) for t in ((event or {}).get("teams") or [])
+            if isinstance(t, dict) and t.get("name")
+        ]
         if (
             self.include_sports
             and yes_token is None
@@ -156,6 +168,10 @@ class PolymarketConnector(MarketDataConnector):
             yes_label=yes_label,
             no_label=no_label,
             slug=raw.get("slug") or None,
+            sports_type=sports_type,
+            game_start=parse_ts(raw.get("gameStartTime")) if sports_type else None,
+            participants=teams if sports_type else [],
+            group_label=raw.get("groupItemTitle") or None,
             open_time=parse_ts(raw.get("startDate")),
             close_time=end_ts,
             expiration_time=end_ts,
@@ -169,15 +185,20 @@ class PolymarketConnector(MarketDataConnector):
         )
 
     async def list_markets(self) -> AsyncIterator[NormalizedMarket]:
+        """Pages /events/keyset (500 events per page, markets nested) so the
+        whole universe fits in max_pages, and sports markets keep their event
+        context (teams, kickoff)."""
         now = datetime.now(timezone.utc)
         stats: dict[str, Any] = {
             "raw": 0, "no_tokens": 0, "excluded_props": 0, "not_accepting": 0,
-            "yielded": 0, "pages": 0, "complete": False, "truncated": False,
+            "stale_games": 0, "yielded": 0, "pages": 0, "events": 0,
+            "complete": False, "truncated": False,
         }
         self.last_stats = stats
         after_cursor: str | None = None
         truncated = False
         page_size = max(1, min(self.config.page_limit, PAGE_SIZE))
+        seen: set[str] = set()
 
         for page in range(self.config.max_pages):
             params: dict[str, Any] = {
@@ -185,40 +206,51 @@ class PolymarketConnector(MarketDataConnector):
                 "closed": "false",
                 "end_date_min": _iso_z(now),
                 "end_date_max": _iso_z(now + timedelta(hours=self.window_hours)),
-                "order": "endDate",
-                "ascending": "true",
             }
             if after_cursor:
                 params["after_cursor"] = after_cursor
 
-            data = await self.gamma.get_json("/markets/keyset", params=params)
-            raw_markets = (
-                data.get("markets", [])
+            data = await self.gamma.get_json("/events/keyset", params=params)
+            events = (
+                data.get("events", [])
                 if isinstance(data, dict)
                 else (data if isinstance(data, list) else [])
             )
 
-            if not raw_markets:
+            if not events:
                 stats["complete"] = True
                 break
 
             stats["pages"] += 1
-            for raw in raw_markets:
-                if not isinstance(raw, dict):
+            for event in events:
+                if not isinstance(event, dict):
                     continue
-                stats["raw"] += 1
-                market = self._normalise_market(raw)
-                if not (market.market_id and market.yes_token and market.no_token):
-                    stats["no_tokens"] += 1
-                    continue
-                if _is_sports_prop(market.title):
-                    stats["excluded_props"] += 1
-                    continue
-                if not market.accepting_orders:
-                    stats["not_accepting"] += 1
-                    continue
-                stats["yielded"] += 1
-                yield market
+                stats["events"] += 1
+                for raw in event.get("markets") or []:
+                    if not isinstance(raw, dict) or raw.get("closed"):
+                        continue
+                    stats["raw"] += 1
+                    market = self._normalise_market(raw, event)
+                    if not market.market_id or market.market_id in seen:
+                        continue
+                    seen.add(market.market_id)
+                    if not (market.yes_token and market.no_token):
+                        stats["no_tokens"] += 1
+                        continue
+                    if market.sports_type and market.sports_type != "moneyline":
+                        stats["excluded_props"] += 1  # spreads, totals, props
+                        continue
+                    if not market.sports_type and _is_sports_prop(market.title):
+                        stats["excluded_props"] += 1
+                        continue
+                    if market.game_start and market.game_start < now - timedelta(hours=12):
+                        stats["stale_games"] += 1  # finished game left open
+                        continue
+                    if not market.accepting_orders:
+                        stats["not_accepting"] += 1
+                        continue
+                    stats["yielded"] += 1
+                    yield market
 
             next_cursor = data.get("next_cursor") if isinstance(data, dict) else None
             if not next_cursor:
@@ -235,11 +267,11 @@ class PolymarketConnector(MarketDataConnector):
 
         stats["truncated"] = truncated
         log.info(
-            "Polymarket fetch: pages=%d raw=%d usable=%d "
-            "no_yes_no_tokens=%d not_accepting=%d%s",
-            stats["pages"], stats["raw"], stats["yielded"],
-            stats["no_tokens"], stats["not_accepting"],
-            " TRUNCATED at max_pages" if truncated else "",
+            "Polymarket fetch: pages=%d events=%d raw=%d usable=%d "
+            "no_yes_no_tokens=%d props=%d stale_games=%d not_accepting=%d%s",
+            stats["pages"], stats["events"], stats["raw"], stats["yielded"],
+            stats["no_tokens"], stats["excluded_props"], stats["stale_games"],
+            stats["not_accepting"], " TRUNCATED at max_pages" if truncated else "",
         )
 
     @staticmethod
@@ -259,11 +291,53 @@ class PolymarketConnector(MarketDataConnector):
                 result.append(BookLevel(price=price, size=size))
         return result
 
+    BATCH_SIZE = 50
+
+    async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
+        """Many YES-token books per request via the read-only POST /books
+        lookup. The next get_order_book(YES) for a market consumes its entry."""
+        self._prefetched.clear()
+        tokens = list(dict.fromkeys(m.yes_token for m in markets if m.yes_token))
+        chunks = [tokens[i:i + self.BATCH_SIZE] for i in range(0, len(tokens), self.BATCH_SIZE)]
+
+        async def one(chunk: list[str]) -> None:
+            data = await self.clob.readonly_post_json(
+                "/books", [{"token_id": t} for t in chunk]
+            )
+            for item in data if isinstance(data, list) else []:
+                if isinstance(item, dict) and item.get("asset_id") in chunk:
+                    self._prefetched[str(item["asset_id"])] = (time.monotonic(), item)
+
+        results = await asyncio.gather(*(one(c) for c in chunks), return_exceptions=True)
+        failed = [r for r in results if isinstance(r, Exception)]
+        if failed:
+            log.warning("Polymarket batch books: %d of %d requests failed: %s",
+                        len(failed), len(chunks), failed[0])
+        return len(self._prefetched)
+
+    async def get_order_books(self, market: NormalizedMarket) -> dict[Side, OrderBook]:
+        """Both sides from the YES token's book: the NO book is its mirror
+        (NO asks = 1 - YES bids, NO bids = 1 - YES asks), verified on live data."""
+        yes = await self.get_order_book(market, Side.YES)
+        mirror = lambda levels: [  # noqa: E731
+            BookLevel(price=D(1) - level.price, size=level.size) for level in levels
+        ]
+        no = OrderBook(
+            venue=self.venue, market_id=market.market_id, side=Side.NO,
+            bids=sorted(mirror(yes.asks), key=lambda l: l.price, reverse=True),
+            asks=sorted(mirror(yes.bids), key=lambda l: l.price),
+            source_ts=yes.source_ts, fetched_at=yes.fetched_at,
+        )
+        return {Side.YES: yes, Side.NO: no}
+
     async def get_order_book(self, market: NormalizedMarket, side: Side) -> OrderBook:
         token = market.yes_token if side is Side.YES else market.no_token
         if not token:
             raise ValueError(f"Missing {side.value} token for {market.market_id}")
-        data = await self.clob.get_json("/book", params={"token_id": token})
+        cached = self._prefetched.pop(token, None) if side is Side.YES else None
+        data = cached[1] if cached and time.monotonic() - cached[0] < PREFETCH_TTL else None
+        if data is None:
+            data = await self.clob.get_json("/book", params={"token_id": token})
         bids = sorted(
             self._parse_levels(data.get("bids", [])),
             key=lambda level: level.price, reverse=True,
@@ -272,10 +346,10 @@ class PolymarketConnector(MarketDataConnector):
             self._parse_levels(data.get("asks", [])),
             key=lambda level: level.price,
         )
+        # The CLOB "timestamp" is when the book last changed, not when it was
+        # served: a quiet book can be hours "old" yet current. Staleness is
+        # judged from fetched_at instead.
         source_ts = None
-        ts = data.get("timestamp")
-        if ts and str(ts).isdigit():
-            source_ts = datetime.fromtimestamp(int(ts) / 1000, tz=timezone.utc)
         return OrderBook(
             venue=self.venue,
             market_id=market.market_id,

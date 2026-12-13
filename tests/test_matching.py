@@ -54,7 +54,7 @@ def test_different_threshold_is_rejected(tmp_path, clock):
 
 
 def test_expiry_hours_apart_ok_days_apart_rejected(tmp_path, clock):
-    title = "Will Bitcoin be above $100,000 on December 31, 2026?"
+    title = "Will Gavin Newsom announce a 2028 presidential run by December 31, 2026?"
     m = _matcher(tmp_path, clock)
     near = m.compare(_k(title), _p(title, close=CLOSE + timedelta(hours=6)))
     assert near.status is MatchStatus.APPROVED
@@ -68,6 +68,18 @@ def test_crypto_updown_windows_stay_strict(tmp_path, clock):
     k = _k("Bitcoin up or down 15 minutes")
     shifted = m.compare(k, _p("Bitcoin Up or Down - 15 minute", close=CLOSE + timedelta(minutes=15)))
     assert shifted.status is MatchStatus.REJECTED
+
+
+def test_price_thresholds_at_different_times_are_rejected(tmp_path, clock):
+    # Seen live: same strike, 3am ET (Kalshi) vs noon ET (Polymarket) = different bets.
+    m = _matcher(tmp_path, clock)
+    k = _k("Will Bitcoin be above $52000 on Dec 16 at 3:00am ET?")
+    p = _p("Will the price of Bitcoin be above $52,000 on December 16?",
+           close=CLOSE + timedelta(hours=9))
+    assert m.compare(k, p).status is MatchStatus.REJECTED
+    gold = m.compare(_k("Will gold close above $3000 at 4pm on Dec 16?"),
+                     _p("Will gold close above $3000 on Dec 16?", close=CLOSE + timedelta(hours=2)))
+    assert gold.status is not MatchStatus.APPROVED
 
 
 def test_different_resolution_source_lowers_confidence(tmp_path, clock):

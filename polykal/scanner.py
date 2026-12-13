@@ -86,6 +86,7 @@ class Scanner:
         self.last_scan: dict[str, Any] = {}
         self._universe: dict[str, Any] | None = None
         self._discovered_at = None
+        self._refresh_task: asyncio.Task | None = None
 
     # ----- control ------------------------------------------------------
 
@@ -154,37 +155,43 @@ class Scanner:
             (polymarket_market, Side.YES),
             (polymarket_market, Side.NO),
         ]
-        both = getattr(self.kalshi, "get_order_books", None)
-        if both is not None:
-            # One Kalshi request yields both sides (NO asks = 1 - YES bids).
-            async def kalshi_pair():
-                try:
-                    async with self.book_semaphore:
-                        pair = await both(kalshi_market)
-                except Exception as exc:
-                    self.health.failure("kalshi_books", str(exc))
-                    return [None, None]
-                self.health.success("kalshi_books", "Order book fetched")
-                out = []
-                for side in (Side.YES, Side.NO):
-                    book = normalise_book(pair[side], self.settings.arbitrage.depth_levels)
-                    self.portfolio.mark(
-                        Venue.KALSHI, kalshi_market.market_id, side,
-                        book.best_bid.price if book.best_bid else None,
-                    )
-                    out.append(book)
-                return out
+        async def pair_of(market: NormalizedMarket) -> list[OrderBook | None]:
+            connector = self.by_venue.get(market.venue)
+            both = getattr(connector, "get_order_books", None)
+            if both is None:
+                return list(await asyncio.gather(
+                    *(self.fetch_book(market.venue, market.market_id, side)
+                      for side in (Side.YES, Side.NO))
+                ))
+            # One request yields both sides (NO asks = 1 - YES bids).
+            component = f"{market.venue.value}_books"
+            try:
+                async with self.book_semaphore:
+                    pair = await both(market)
+            except Exception as exc:
+                self.health.failure(component, str(exc))
+                log_event(
+                    log, logging.WARNING,
+                    f"Book fetch failed {market.venue.value} {market.market_id}: {exc}",
+                    component="orderbooks", venue=market.venue.value,
+                    market_id=market.market_id,
+                )
+                return [None, None]
+            self.health.success(component, "Order book fetched")
+            out: list[OrderBook | None] = []
+            for side in (Side.YES, Side.NO):
+                book = normalise_book(pair[side], self.settings.arbitrage.depth_levels)
+                self.portfolio.mark(
+                    market.venue, market.market_id, side,
+                    book.best_bid.price if book.best_bid else None,
+                )
+                out.append(book)
+            return out
 
-            kalshi_books, *poly_books = await asyncio.gather(
-                kalshi_pair(),
-                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.YES),
-                self.fetch_book(Venue.POLYMARKET, polymarket_market.market_id, Side.NO),
-            )
-            results = [*kalshi_books, *poly_books]
-        else:
-            results = await asyncio.gather(
-                *(self.fetch_book(m.venue, m.market_id, side) for m, side in keys)
-            )
+        kalshi_books, poly_books = await asyncio.gather(
+            pair_of(kalshi_market), pair_of(polymarket_market)
+        )
+        results = [*kalshi_books, *poly_books]
         now = self.clock.now()
         books: dict[tuple[Venue, Side], OrderBook] = {}
         for (market, side), book in zip(keys, results):
@@ -265,7 +272,6 @@ class Scanner:
         kalshi_markets = discovery.by_venue.get(Venue.KALSHI, [])
         polymarket_markets = discovery.by_venue.get(Venue.POLYMARKET, [])
         self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
-        self.repository.upsert_markets(discovery.markets)
 
         errors: list[str] = []
         for venue in Venue:
@@ -285,6 +291,15 @@ class Scanner:
             self.matcher.match_all, kalshi_markets, polymarket_markets
         )
         self._check_stop()
+        # Persist only markets that take part in a match: the full universe
+        # (~150k markets) would bloat the saved state.
+        matched = {
+            key
+            for d in decisions if d.status is not MatchStatus.REJECTED
+            for key in ((Venue.KALSHI, d.kalshi_market_id),
+                        (Venue.POLYMARKET, d.polymarket_market_id))
+        }
+        self.repository.upsert_markets([self.markets[k] for k in matched if k in self.markets])
         self.repository.save_matches(decisions)
         for decision in decisions:
             if decision.status is not MatchStatus.REJECTED:
@@ -315,6 +330,16 @@ class Scanner:
         }
         self._discovered_at = self.clock.now()
 
+    async def _background_refresh(self) -> None:
+        try:
+            await self._refresh_universe({}, [])
+        except (StopRequested, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            log.exception("Background discovery failed")
+            self.repository.system_event("ERROR", "discovery", str(exc))
+            self._discovered_at = self.clock.now()  # retry after the normal interval
+
     async def scan_once(self) -> dict[str, Any]:
         scan_id = self.repository.start_scan(self.session_id)
         started = time.monotonic()
@@ -331,8 +356,15 @@ class Scanner:
             discovery_stats["positions"] = await self.manage_positions()
             self._check_stop()
 
-            if self._discovery_due():
+            if self._universe is None:
                 await self._refresh_universe(discovery_stats, scan_errors)
+            elif self._discovery_due() and (
+                self._refresh_task is None or self._refresh_task.done()
+            ):
+                # Discovery + matching take minutes on the full universe; run
+                # them in the background and keep pricing the cached pairs.
+                self._refresh_task = asyncio.create_task(self._background_refresh())
+                discovery_stats["discovery"] = "refreshing in background"
             else:
                 discovery_stats["discovery"] = "cached"
             u = self._universe
@@ -353,6 +385,21 @@ class Scanner:
                 complete = False
             counts["approved"] = len(pairs[:limit])
             self._check_stop()
+            # One request per 50 markets on each venue instead of one per market.
+            batch = [
+                (getattr(self.by_venue.get(venue), "prefetch_order_books", None), ms)
+                for venue, ms in (
+                    (Venue.KALSHI, [k for _, k, _ in pairs[:limit]]),
+                    (Venue.POLYMARKET, [p for _, _, p in pairs[:limit]]),
+                )
+            ]
+            fetched = await asyncio.gather(
+                *(fn(ms) for fn, ms in batch if fn is not None and ms),
+                return_exceptions=True,
+            )
+            for result in fetched:
+                if isinstance(result, Exception):
+                    log.warning("Batch book prefetch failed: %s", result)
             # Pairs are priced concurrently; the book semaphore and the
             # per-venue rate limiter cap the request rate.
             await asyncio.gather(
@@ -414,12 +461,15 @@ class Scanner:
         for opportunity in opportunities:
             opportunity.scan_id = scan_id
             counts["opportunities"] += 1
-            self.repository.save_opportunity(opportunity, scan_id)
+            if opportunity.qualified or opportunity.net_profit > 0:
+                # Thousands of pairs are priced every few seconds; only
+                # near-misses (positive edge) and executables are stored.
+                self.repository.save_opportunity(opportunity, scan_id)
 
             if not opportunity.qualified:
                 counts["rejected"] += 1
                 log_event(
-                    log, logging.INFO,
+                    log, logging.INFO if opportunity.net_profit > 0 else logging.DEBUG,
                     f"Opportunity rejected {opportunity.label}: "
                     + "; ".join(opportunity.reasons),
                     component="arbitrage",
@@ -519,6 +569,10 @@ class Scanner:
                 except asyncio.TimeoutError:
                     pass
         finally:
+            if self._refresh_task and not self._refresh_task.done():
+                self._refresh_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._refresh_task
             if self.stop_requested.is_set() and reason == "completed":
                 reason = "stop_requested"
             await asyncio.gather(

@@ -57,7 +57,11 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
             "rng_seed": 7,
         },
         "arbitrage": {"liquidity_haircut_pct": "0"},
-        "fees": {"polymarket": {"unverified_fee_policy": "reject",
+        # Real venue fee rates, so tests cover fee-inclusive pricing even
+        # though the shipped defaults turn fees off.
+        "fees": {"kalshi": {"taker_rate": "0.07", "maker_rate": "0.0025"},
+                 "polymarket": {"unverified_fee_policy": "reject",
+                                "unverified_upper_bound_rate": "0.10",
                                 "per_category_taker_rate": {"Crypto": "0"}}},
         "risk": {
             "max_risk_per_trade_pct": "0.10",

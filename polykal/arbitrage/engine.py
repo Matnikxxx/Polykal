@@ -184,6 +184,7 @@ class ArbitrageEngine:
         candidates.add(1)
 
         min_edge = self.settings.arbitrage.min_net_edge_pct
+        max_slip = self.settings.risk.max_slippage_pct
         best_ok: _Sized | None = None
         best_any: _Sized | None = None
 
@@ -195,7 +196,13 @@ class ArbitrageEngine:
                 continue
             if best_any is None or sized.edge > best_any.edge:
                 best_any = sized
-            if sized.edge >= min_edge and (
+            # Prefer the most profitable size whose depth slippage still passes
+            # risk; otherwise thin books get sized deep and then rejected.
+            slip = (
+                (sized.first.slippage + sized.second.slippage) / sized.capital
+                if sized.capital > 0 else D(0)
+            )
+            if sized.edge >= min_edge and slip <= max_slip and (
                 best_ok is None or sized.net_profit > best_ok.net_profit
             ):
                 best_ok = sized
@@ -285,6 +292,13 @@ class ArbitrageEngine:
             reasons.append(
                 f"Net edge {sized.edge:.4f} is below the "
                 f"{self.settings.arbitrage.min_net_edge_pct} threshold"
+            )
+        if sized.edge > self.settings.arbitrage.max_net_edge_pct:
+            # Seen live: Polymarket 99% draw vs Kalshi 23% on the "same" game.
+            # Gaps this large are a rules/information difference, not free money.
+            reasons.append(
+                f"Net edge {sized.edge:.4f} above {self.settings.arbitrage.max_net_edge_pct}: "
+                "suspicious, venues likely disagree on rules or the event state"
             )
         if match.status.value != "approved":
             reasons.append("Market equivalence is not approved")

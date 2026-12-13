@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import time
+
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -18,6 +21,7 @@ from .http import ReadOnlyHttpClient
 log = logging.getLogger(__name__)
 
 WINDOW_HOURS = 240
+PREFETCH_TTL = 5.0  # seconds a batch-fetched book may be used
 
 # Sports / live-prop series prefixes that cannot cross-match Polymarket
 # binaries. Centrally editable.
@@ -82,6 +86,8 @@ class KalshiConnector(MarketDataConnector):
         self.config = config
         self.window_hours = window_hours
         self.include_sports = include_sports
+        # Batch-fetched books, consumed once and only while fresh.
+        self._prefetched: dict[str, tuple[float, dict[str, Any]]] = {}
         self.last_stats: dict[str, Any] = {}
         self.http = ReadOnlyHttpClient(
             venue=self.venue.value,
@@ -138,6 +144,7 @@ class KalshiConnector(MarketDataConnector):
             params: dict[str, Any] = {
                 "limit": self.config.page_limit,
                 "status": "open",
+                "mve_filter": "exclude",  # skip ~40k multi-leg parlay markets
                 "min_close_ts": now_ts,
                 "max_close_ts": now_ts + self.window_hours * 3600,
                 "mve_filter": "exclude",
@@ -209,12 +216,40 @@ class KalshiConnector(MarketDataConnector):
                 levels.append(BookLevel(price=price, size=size))
         return levels
 
+    BATCH_SIZE = 50  # /markets/orderbooks returns at most ~60 books per call
+
+    async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
+        """Fetch many books with one request per BATCH_SIZE markets. The next
+        get_order_books() call for each market uses (and consumes) the result,
+        so a later fetch, e.g. for the second execution leg, is always fresh."""
+        self._prefetched.clear()
+        tickers = list(dict.fromkeys(m.market_id for m in markets))
+        chunks = [tickers[i:i + self.BATCH_SIZE] for i in range(0, len(tickers), self.BATCH_SIZE)]
+
+        async def one(chunk: list[str]) -> None:
+            data = await self.http.get_json(
+                "/markets/orderbooks", params=[("tickers", t) for t in chunk]
+            )
+            for item in (data.get("orderbooks") or []) if isinstance(data, dict) else []:
+                if isinstance(item, dict) and item.get("ticker") in chunk:
+                    self._prefetched[item["ticker"]] = (time.monotonic(), item)
+
+        results = await asyncio.gather(*(one(c) for c in chunks), return_exceptions=True)
+        failed = [r for r in results if isinstance(r, Exception)]
+        if failed:
+            log.warning("Kalshi batch books: %d of %d requests failed: %s",
+                        len(failed), len(chunks), failed[0])
+        return len(self._prefetched)
+
     async def get_order_books(self, market: NormalizedMarket) -> dict[Side, OrderBook]:
-        """Both outcome books from a single request."""
-        data = await self.http.get_json(
-            f"/markets/{market.market_id}/orderbook",
-            params={"depth": 100},
-        )
+        """Both outcome books from a single request (or a prefetched batch)."""
+        cached = self._prefetched.pop(market.market_id, None)
+        data = cached[1] if cached and time.monotonic() - cached[0] < PREFETCH_TTL else None
+        if data is None:
+            data = await self.http.get_json(
+                f"/markets/{market.market_id}/orderbook",
+                params={"depth": 100},
+            )
         # API returns orderbook_fp with yes_dollars / no_dollars keys
         root = (
             data.get("orderbook_fp") or data.get("orderbook", data)

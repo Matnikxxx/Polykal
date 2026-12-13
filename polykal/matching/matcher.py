@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import bisect
 import hashlib
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,7 +22,9 @@ from ..core.models import (
     Venue,
 )
 from ..core.money import D
-from .sports import GameInfo, game_info
+from .sports import (
+    _KALSHI_GAME, GameInfo, _is_tie, kalshi_game, pair_polarity, polymarket_game, same_teams,
+)
 
 
 _STOP_WORDS = {
@@ -55,6 +57,7 @@ _SYNONYMS = {
 _ABOVE = ("above", "over", "greater", "exceed", "exceeds", "higher", "more")
 _BELOW = ("below", "under", "less", "lower", "beneath")
 
+_TIME_OF_DAY = re.compile(r"\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\bnoon\b|\bmidnight\b", re.I)
 _CRYPTO_ASSETS = {"bitcoin", "ethereum", "solana", "ripple", "dogecoin"}
 
 _NUMBER = re.compile(
@@ -217,6 +220,7 @@ class MarketMatcher:
     # Pairs further apart than this in close time are never compared.
     candidate_window_seconds = 86400
     max_candidates_per_market = 5
+    max_token_postings = 400  # tokens shared by more markets are too common to index
 
     def __init__(
         self,
@@ -462,8 +466,10 @@ class MarketMatcher:
         if manual:
             return manual
 
-        kg, pg = games or (game_info(kalshi), game_info(polymarket))
-        if kg or pg or polymarket.yes_label:
+        # Kalshi game info needs the sibling markets of its event, so only
+        # match_all can supply it; a lone compare() cannot pair a game.
+        kg, pg = games or (None, polymarket_game(polymarket))
+        if kg or pg or polymarket.yes_label or polymarket.sports_type:
             return self._sports_decision(kalshi, polymarket, kg, pg, ambiguous)
 
         left, right = parsed or (parse_title(kalshi.title), parse_title(polymarket.title))
@@ -521,8 +527,13 @@ class MarketMatcher:
                 "Distinctive terms differ: " + ", ".join(sorted(unmatched)[:8])
             )
 
+        # Price-threshold markets on an asset ("BTC above $52k at 3am") are
+        # different bets at different times: they keep the strict tolerance.
+        strict = structural or bool(left.asset or right.asset) or any(
+            _TIME_OF_DAY.search(m.title) for m in (kalshi, polymarket)
+        )
         expiry_approved, expiry_review, expiry_delta = self._expiry_check(
-            kalshi, polymarket, structural
+            kalshi, polymarket, strict
         )
         evidence["expiry_delta_seconds"] = expiry_delta
 
@@ -602,56 +613,48 @@ class MarketMatcher:
         pg: GameInfo | None,
         ambiguous: bool,
     ) -> MatchDecision:
-        """Game markets: same league, same two teams, same local game date."""
+        """Game markets: same two participants, same game date, same YES outcome."""
         evidence: dict[str, Any] = {
             "kalshi_game": repr(kg), "polymarket_game": repr(pg),
         }
-        polarity = "same"
+        polarity: str | None = "same"
         hard: list[str] = []
         reasons: list[str] = []
 
         if kg is None or pg is None:
             hard.append(
-                "Named-outcome market could not be resolved to the same game on "
-                "both venues (league, teams and date are required)"
+                "Game market could not be resolved to the same game on both "
+                "venues (participants, date and outcome are required)"
             )
-        elif kg.game_key != pg.game_key:
-            if kg.league != pg.league:
-                hard.append(f"Different leagues: {kg.league} vs {pg.league}")
-            elif kg.teams != pg.teams:
-                hard.append(f"Different teams: {kg.names} vs {pg.names}")
-            else:
-                hard.append(f"Different game dates: {kg.game_date} vs {pg.game_date}")
         else:
-            polarity = "same" if kg.yes_team == pg.yes_team else "inverted"
-            reasons.append(
-                f"Same {kg.league} game on {kg.game_date}: {' vs '.join(pg.names)}"
-            )
-            reasons.append(
-                f"Kalshi YES = {kg.yes_team} wins; Polymarket first outcome = "
-                f"{pg.yes_team} wins ({polarity})"
-            )
-            if self.sports.trust_official_results:
-                reasons.append("Both settle on the official league result")
+            polarity, note = pair_polarity(kg, pg)
+            if polarity is None:
+                hard.append(note)
             else:
-                ok, _, note = self._source_check(kalshi, polymarket)
-                (reasons if ok else hard).append(note)
+                reasons.append(
+                    f"Same game on {pg.game_date}: {pg.teams[0]} vs {pg.teams[1]} "
+                    f"(Kalshi {kg.sport}, Polymarket {pg.sport})"
+                )
+                reasons.append(f"{note} ({polarity})")
+                if self.sports.trust_official_results:
+                    reasons.append("Both settle on the official game result")
+                else:
+                    ok, _, src = self._source_check(kalshi, polymarket)
+                    (reasons if ok else hard).append(src)
 
+        review_sports = {x.upper() for x in self.sports.review_sports}
         if hard:
             status, confidence = MatchStatus.REJECTED, D(0)
             reasons = hard
         elif ambiguous:
             status, confidence = MatchStatus.REVIEW, D("0.80")
             reasons.append(
-                "More than one game between these teams on this date "
-                "(e.g. doubleheader); manual review required"
+                "More than one game between these participants around this "
+                "date (e.g. doubleheader); manual review required"
             )
-        elif kg.league not in self.sports.auto_approve_leagues:
+        elif kg.sport.upper() in review_sports or pg.sport.upper() in review_sports:
             status, confidence = MatchStatus.REVIEW, D("0.80")
-            reasons.append(
-                f"{kg.league} games can end tied or be voided differently per "
-                "venue; not in sports.auto_approve_leagues"
-            )
+            reasons.append("Sport is listed in sports.review_sports")
         else:
             status = MatchStatus.APPROVED
             confidence = D("0.96") if polarity == "same" else D("0.95")
@@ -667,8 +670,70 @@ class MarketMatcher:
             reasons=reasons,
             evidence=evidence,
             created_at=self.clock.now(),
-            polarity=polarity,
+            polarity=polarity or "same",
         )
+
+    def _sports_pairs(
+        self,
+        kalshi_markets: list[NormalizedMarket],
+        polymarket_markets: list[NormalizedMarket],
+        poly_by_id: dict[str, NormalizedMarket],
+    ) -> tuple[list[MatchDecision], set[str]]:
+        """Pair game markets by participants and date (any sport or league).
+        Returns the decisions and the Kalshi market ids handled here."""
+        k_events: dict[str, list[NormalizedMarket]] = {}
+        for m in kalshi_markets:
+            ev = (m.event_id or "").upper()
+            if _KALSHI_GAME.match(ev):
+                k_events.setdefault(ev, []).append(m)
+        handled = {m.market_id for ms in k_events.values() for m in ms}
+
+        p_events: dict[str, list[tuple[str, GameInfo]]] = {}
+        p_by_date: dict[Any, list[str]] = {}
+        for m in polymarket_markets:
+            g = polymarket_game(m)
+            if g is None:
+                continue
+            key = m.event_id or f"{g.teams}{g.game_date}"
+            if key not in p_events:
+                p_by_date.setdefault(g.game_date, []).append(key)
+            p_events.setdefault(key, []).append((m.market_id, g))
+
+        k_games: dict[str, list[tuple[NormalizedMarket, GameInfo]]] = {}
+        matched: dict[str, list[str]] = {}
+        usage: dict[str, int] = {}
+        for ev, ms in k_events.items():
+            labels = list(dict.fromkeys(
+                m.yes_label for m in ms if m.yes_label and not _is_tie(m.yes_label)
+            ))
+            has_draw = any(_is_tie(m.yes_label) for m in ms)
+            games = [(m, g) for m in ms if (g := kalshi_game(m, tuple(labels), has_draw))]
+            if not games:
+                continue
+            k_games[ev] = games
+            k0 = games[0][1]
+            found = []
+            for delta in (-1, 0, 1):
+                day = k0.game_date.fromordinal(k0.game_date.toordinal() + delta)
+                for key in p_by_date.get(day, []):
+                    if same_teams(k0, p_events[key][0][1]):
+                        found.append(key)
+            matched[ev] = found
+            for key in found:
+                usage[key] = usage.get(key, 0) + 1
+
+        decisions: list[MatchDecision] = []
+        for ev, found in matched.items():
+            ambiguous = len(found) > 1 or any(usage[k] > 1 for k in found)
+            for kalshi, kg in k_games[ev]:
+                for key in found:
+                    for p_id, pg in p_events[key]:
+                        if pair_polarity(kg, pg)[0] is None:
+                            continue  # other outcome of the same game, not a pair
+                        decisions.append(self.compare(
+                            kalshi, poly_by_id[p_id], games=(kg, pg), ambiguous=ambiguous,
+                        ))
+        return decisions, handled
 
     def match_all(
         self,
@@ -680,13 +745,6 @@ class MarketMatcher:
         parsed_poly = {m.market_id: parse_title(m.title) for m in polymarket_markets}
         poly_by_id = {m.market_id: m for m in polymarket_markets}
 
-        timed = sorted(
-            (m.effective_close.timestamp(), m.market_id)
-            for m in polymarket_markets
-            if m.effective_close
-        )
-        times = [t for t, _ in timed]
-        untimed = [m.market_id for m in polymarket_markets if not m.effective_close]
         window = max(
             self.candidate_window_seconds, self.config.review_expiry_delta_seconds
         )
@@ -698,52 +756,60 @@ class MarketMatcher:
         decisions: list[MatchDecision] = []
         compared = 0
 
-        # Sports games are paired by game key, not by title words.
-        p_games = {m.market_id: game_info(m) for m in polymarket_markets}
-        k_games = {m.market_id: game_info(m) for m in kalshi_markets}
-        p_by_game: dict[tuple, list[str]] = {}
-        for p_id, g in p_games.items():
-            if g:
-                p_by_game.setdefault(g.game_key, []).append(p_id)
-        k_events: dict[tuple, set[str]] = {}
-        for m in kalshi_markets:
-            g = k_games[m.market_id]
-            if g:
-                k_events.setdefault(g.game_key, set()).add(m.event_id or m.market_id)
-        ambiguous_games = {k for k, ids in p_by_game.items() if len(ids) > 1} | {
-            k for k, events in k_events.items() if len(events) > 1
+        # Sports games are paired by participants and date, not by title words.
+        sports_decisions, sports_kalshi = self._sports_pairs(
+            kalshi_markets, polymarket_markets, poly_by_id
+        )
+        compared += len(sports_decisions)
+        decisions.extend(sports_decisions)
+        named = {
+            m.market_id for m in polymarket_markets if m.yes_label or m.sports_type
         }
-        named = {m.market_id for m in polymarket_markets if m.yes_label}
+
+        # Candidate index: Polymarket markets sharing a reasonably rare title
+        # token. Scanning every market in the time window does not scale to
+        # ~100k markets per venue.
+        postings: dict[str, list[str]] = {}
+        for p_id, parsed in parsed_poly.items():
+            if p_id in named:
+                continue
+            for token in parsed.tokens | ({parsed.asset} if parsed.asset else set()):
+                postings.setdefault(token, []).append(p_id)
+        close_ts = {
+            m.market_id: m.effective_close.timestamp()
+            for m in polymarket_markets if m.effective_close
+        }
 
         for kalshi in kalshi_markets:
-            kg = k_games[kalshi.market_id]
-            if kg:
-                game_ids = p_by_game.get(kg.game_key, [])
-                for p_id in game_ids:
-                    compared += 1
-                    decisions.append(self.compare(
-                        kalshi, poly_by_id[p_id], games=(kg, p_games[p_id]),
-                        ambiguous=kg.game_key in ambiguous_games,
-                    ))
+            manual_ids = set(manual_by_kalshi.get(kalshi.market_id, []))
+            if kalshi.market_id in sports_kalshi:
                 # Manual mappings are always compared, sports or not.
-                for p_id in set(manual_by_kalshi.get(kalshi.market_id, [])) - set(game_ids):
+                for p_id in manual_ids:
                     if p_id in poly_by_id:
                         compared += 1
                         decisions.append(self.compare(kalshi, poly_by_id[p_id]))
                 continue
 
             left = parse_title(kalshi.title)
-            candidate_ids: list[str] = list(untimed)
             close = kalshi.effective_close or kalshi.close_time
-            if close:
-                ts = close.timestamp()
-                lo = bisect.bisect_left(times, ts - window)
-                hi = bisect.bisect_right(times, ts + window)
-                candidate_ids.extend(pid for _, pid in timed[lo:hi])
-            else:
-                candidate_ids.extend(pid for _, pid in timed)
-
-            manual_ids = set(manual_by_kalshi.get(kalshi.market_id, []))
+            # Jaccard >= prefilter needs at least that share of our tokens in
+            # common, so count shared tokens first and only score the rest.
+            shared: dict[str, int] = {}
+            for token in left.tokens:
+                ids = postings.get(token)
+                if ids and len(ids) <= self.max_token_postings:
+                    for p_id in ids:
+                        shared[p_id] = shared.get(p_id, 0) + 1
+            need = max(1, math.ceil(self.prefilter_jaccard * len(left.tokens)))
+            pool = {p_id for p_id, n in shared.items() if n >= need}
+            if left.asset and left.direction == "updown":
+                pool.update(postings.get(left.asset, ()))  # crypto up/down: structural
+            k_ts = close.timestamp() if close else None
+            candidate_ids = [
+                p_id for p_id in pool
+                if k_ts is None or p_id not in close_ts
+                or abs(close_ts[p_id] - k_ts) <= window
+            ]
             candidates: list[MatchDecision] = []
 
             for p_id in dict.fromkeys(candidate_ids):

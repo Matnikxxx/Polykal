@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -85,8 +86,10 @@ async def test_polymarket_keyset_pagination_and_up_down_tokens():
         "endDate": (NOW + timedelta(hours=3)).isoformat(),
     }
     pages = {
-        None: {"markets": [raw(1), raw(2, ("Up", "Down"))], "next_cursor": "n1"},
-        "n1": {"markets": [raw(3, ("Lakers", "Celtics"))], "next_cursor": None},
+        None: {"events": [{"id": "e1", "markets": [raw(1), raw(2, ("Up", "Down"))]}],
+               "next_cursor": "n1"},
+        "n1": {"events": [{"id": "e2", "markets": [raw(3, ("Lakers", "Celtics"))]}],
+               "next_cursor": None},
     }
 
     async def fake(path, params=None):
@@ -198,4 +201,92 @@ async def test_polymarket_result_for_named_and_yes_no_outcomes():
     assert await conn.get_market_result("0xg") == "NO"  # first outcome (YES) lost
     assert await conn.get_market_result("0xy") == "YES"
     assert await conn.get_market_result("0xv") is None  # void/50-50 stays unsettled
+    await conn.close()
+
+
+async def test_polymarket_game_events_keep_sports_context():
+    from datetime import datetime, timezone
+    conn = PolymarketConnector(PolyConnCfg(max_pages=2))
+    soon = datetime.now(timezone.utc) + timedelta(hours=3)
+    old = datetime.now(timezone.utc) - timedelta(days=3)
+
+    def mk(i, kind, start, outcomes=("Yes", "No"), group=None):
+        return {
+            "conditionId": f"0x{i}", "question": f"Q{i}", "active": True, "closed": False,
+            "acceptingOrders": True, "outcomes": list(outcomes),
+            "clobTokenIds": [f"t{i}a", f"t{i}b"], "endDate": soon.isoformat(),
+            "sportsMarketType": kind, "gameStartTime": start.isoformat(),
+            "groupItemTitle": group,
+        }
+
+    event = {"id": "ev1", "teams": [{"name": "Aston Villa FC"}, {"name": "Leeds United FC"}],
+             "markets": [mk(1, "moneyline", soon, group="Aston Villa FC"),
+                         mk(2, "spreads", soon), mk(3, "moneyline", old)]}
+
+    async def fake(path, params=None):
+        assert path == "/events/keyset"
+        return {"events": [event], "next_cursor": None}
+
+    conn.gamma.get_json = fake
+    markets = await _collect(conn)
+    assert [m.market_id for m in markets] == ["0x1"]
+    game = markets[0]
+    assert game.sports_type == "moneyline" and game.event_id == "ev1"
+    assert game.participants == ["Aston Villa FC", "Leeds United FC"]
+    assert game.group_label == "Aston Villa FC" and game.game_start is not None
+    assert conn.last_stats["excluded_props"] == 1 and conn.last_stats["stale_games"] == 1
+    await conn.close()
+
+
+async def test_polymarket_no_book_is_mirror_of_yes_and_batch_prefetch_used_once():
+    from polykal.core.models import Side
+    conn = PolymarketConnector(PolyConnCfg())
+    m = market(Venue.POLYMARKET, "0x1", "Q").model_copy(update={"yes_token": "ty", "no_token": "tn"})
+    book = {"asset_id": "ty", "bids": [{"price": "0.40", "size": "10"}],
+            "asks": [{"price": "0.45", "size": "7"}]}
+    calls = {"post": 0, "get": 0}
+
+    async def post(path, payload):
+        calls["post"] += 1
+        assert path == "/books" and payload == [{"token_id": "ty"}]
+        return [book]
+
+    async def get(path, params=None):
+        calls["get"] += 1
+        return book
+
+    conn.clob.readonly_post_json, conn.clob.get_json = post, get
+    await conn.prefetch_order_books([m])
+    books = await conn.get_order_books(m)
+    assert calls == {"post": 1, "get": 0}
+    no = books[Side.NO]
+    assert [(lv.price, lv.size) for lv in no.asks] == [(Decimal("0.60"), Decimal("10"))]
+    assert [(lv.price, lv.size) for lv in no.bids] == [(Decimal("0.55"), Decimal("7"))]
+    await conn.get_order_books(m)  # prefetched entry is consumed: fetch fresh
+    assert calls == {"post": 1, "get": 1}
+    await conn.close()
+
+
+async def test_kalshi_batch_prefetch_one_request_per_50():
+    conn = KalshiConnector(KalshiConnCfg())
+    ms = [market(Venue.KALSHI, f"KX-{i}", "Q") for i in range(60)]
+    calls = []
+
+    async def fake(path, params=None):
+        calls.append(path)
+        if path == "/markets/orderbooks":
+            return {"orderbooks": [
+                {"ticker": t, "orderbook_fp": {"yes_dollars": [["0.40", "5"]], "no_dollars": []}}
+                for _, t in params
+            ]}
+        return {"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}
+
+    conn.http.get_json = fake
+    await conn.prefetch_order_books(ms)
+    assert calls == ["/markets/orderbooks", "/markets/orderbooks"]
+    for m in ms:
+        await conn.get_order_books(m)
+    assert len(calls) == 2  # every book came from the batch
+    await conn.get_order_books(ms[0])
+    assert calls[-1] == "/markets/KX-0/orderbook"
     await conn.close()

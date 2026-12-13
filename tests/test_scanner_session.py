@@ -194,7 +194,34 @@ async def test_fast_scans_reuse_discovery_until_interval(tmp_path, clock):
     assert connectors[0].book_calls > calls_after_first  # books re-fetched every scan
     clock.advance(300)
     await scanner.scan_once()
+    await scanner._refresh_task  # refresh runs in the background
     assert pages["n"] == 2
+
+
+async def test_slow_rediscovery_does_not_block_price_scans(tmp_path, clock):
+    import asyncio
+    connectors = _connectors()
+    release = asyncio.Event()
+    original = connectors[0].list_markets
+    first = {"done": False}
+
+    async def slow():
+        if first["done"]:
+            await release.wait()  # second discovery hangs until released
+        first["done"] = True
+        async for m in original():
+            yield m
+
+    connectors[0].list_markets = slow
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"discovery_interval_seconds": 60})
+    await scanner.scan_once()
+    clock.advance(61)
+    result = await asyncio.wait_for(scanner.scan_once(), timeout=5)
+    assert result["approved"] == 1  # cached pair still priced
+    assert not scanner._refresh_task.done()
+    release.set()
+    await scanner._refresh_task
+    assert scanner._discovered_at == clock.now()
 
 
 async def test_cached_pairs_drop_once_expired(tmp_path, clock):
