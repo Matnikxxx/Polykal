@@ -279,7 +279,7 @@ async def test_polymarket_game_events_keep_sports_context():
     await conn.close()
 
 
-async def test_polymarket_no_book_is_mirror_of_yes_and_batch_prefetch_used_once():
+async def test_polymarket_no_book_is_mirror_of_yes_and_batch_prefetch_shared_until_discarded():
     from polykal.core.models import Side
     conn = PolymarketConnector(PolyConnCfg())
     m = market(Venue.POLYMARKET, "0x1", "Q").model_copy(update={"yes_token": "ty", "no_token": "tn"})
@@ -303,7 +303,10 @@ async def test_polymarket_no_book_is_mirror_of_yes_and_batch_prefetch_used_once(
     no = books[Side.NO]
     assert [(lv.price, lv.size) for lv in no.asks] == [(Decimal("0.60"), Decimal("10"))]
     assert [(lv.price, lv.size) for lv in no.bids] == [(Decimal("0.55"), Decimal("7"))]
-    await conn.get_order_books(m)  # prefetched entry is consumed: fetch fresh
+    await conn.get_order_books(m)  # another pair with this market: same snapshot
+    assert calls == {"post": 1, "get": 0}
+    conn.discard_prefetched(m)  # execution: always fetch live
+    await conn.get_order_books(m)
     assert calls == {"post": 1, "get": 1}
     await conn.close()
 
@@ -325,9 +328,12 @@ async def test_kalshi_batch_prefetch_one_request_per_50():
     conn.http.get_json = fake
     await conn.prefetch_order_books(ms)
     assert calls == ["/markets/orderbooks", "/markets/orderbooks"]
-    for m in ms:
+    for m in ms + ms:  # a market in two pairs is not fetched again
         await conn.get_order_books(m)
     assert len(calls) == 2  # every book came from the batch
+    conn.discard_prefetched(ms[0])
+    await conn.get_order_books(ms[0])
+    assert calls[-1] == "/markets/KX-0/orderbook"
     await conn.get_order_books(ms[0])
     assert calls[-1] == "/markets/KX-0/orderbook"
     await conn.close()

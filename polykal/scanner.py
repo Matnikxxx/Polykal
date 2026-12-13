@@ -272,7 +272,6 @@ class Scanner:
         self._check_stop()
         kalshi_markets = discovery.by_venue.get(Venue.KALSHI, [])
         polymarket_markets = discovery.by_venue.get(Venue.POLYMARKET, [])
-        self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
 
         errors: list[str] = []
         for venue in Venue:
@@ -287,6 +286,14 @@ class Scanner:
                     component, "Discovery complete",
                     market_count=len(discovery.by_venue.get(venue, [])),
                 )
+
+        if errors and self._universe is not None:
+            # A failed venue read would empty the pair list: keep the last good one.
+            log.warning("Discovery failed (%s); keeping the previous match list", "; ".join(errors))
+            self._universe["errors"] = errors
+            self._discovered_at = self.clock.now()
+            return
+        self.markets = {(m.venue, m.market_id): m for m in discovery.markets}
 
         decisions = await asyncio.to_thread(
             self.matcher.match_all, kalshi_markets, polymarket_markets
@@ -351,6 +358,7 @@ class Scanner:
     async def scan_once(self) -> dict[str, Any]:
         scan_id = self.repository.start_scan(self.session_id)
         started = time.monotonic()
+        self.portfolio.reset_mark_cache()  # pick up positions changed outside this process
         counts = {
             "kalshi": 0, "polymarket": 0, "approved": 0, "review": 0,
             "opportunities": 0, "executable": 0, "executed": 0, "rejected": 0,
@@ -505,6 +513,12 @@ class Scanner:
                 (opportunity.leg_a.venue, opportunity.leg_a.market_id): opportunity.leg_a.token,
                 (opportunity.leg_b.venue, opportunity.leg_b.market_id): opportunity.leg_b.token,
             }
+
+            # Execution re-reads both legs live, never the scan's batch snapshot.
+            for venue, market in ((Venue.KALSHI, kalshi_market), (Venue.POLYMARKET, poly_market)):
+                discard = getattr(self.by_venue.get(venue), "discard_prefetched", None)
+                if discard:
+                    discard(market)
 
             async def provider(venue, market_id, side):
                 return await self.fetch_book(venue, market_id, side, tokens.get((venue, market_id)))

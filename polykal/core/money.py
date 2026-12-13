@@ -6,12 +6,15 @@ from typing import Any
 CENT = Decimal("0.01")
 ZERO = Decimal("0")
 ONE = Decimal("1")
+_INTS = (ZERO, ONE)
 
 
 def D(value: Any) -> Decimal:
     """Exact Decimal from anything numeric-ish. Floats go through str()."""
     if isinstance(value, Decimal):
         return value
+    if type(value) is int:  # hot path in book walks
+        return _INTS[value] if 0 <= value < 2 else Decimal(value)
     if isinstance(value, float):
         return Decimal(str(value))
     if value is None or value == "":

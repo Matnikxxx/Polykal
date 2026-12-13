@@ -45,6 +45,13 @@ class PortfolioAccounting:
         self.repository = repository
         self.settings = settings
         self.clock = clock or SystemClock()
+        # (venue, market_id, side) of active legs: mark() runs for every book in
+        # every scan and must not open a DB transaction for books nobody holds.
+        # A superset is fine (closed legs just cost one query); reset on new legs.
+        self._open_legs: set[tuple[str, str, str]] | None = None
+
+    def reset_mark_cache(self) -> None:
+        self._open_legs = None
 
     @property
     def payout(self) -> Decimal:
@@ -178,6 +185,7 @@ class PortfolioAccounting:
                 recovery_status, now, status, now, state.position_id,
             ),
         )
+        self._open_legs = None
         for leg in (state.a, state.b):
             cx.execute(
                 """
@@ -407,6 +415,19 @@ class PortfolioAccounting:
     def mark(self, venue: Venue, market_id: str, side: Side, bid: Decimal | None) -> None:
         """Store the latest liquidation price for open legs on this book."""
         if bid is None:
+            return
+        if self._open_legs is None:
+            with self.repository.db.transaction() as cx:
+                self._open_legs = {
+                    tuple(row) for row in cx.execute(
+                        f"""
+                        SELECT l.venue, l.market_id, l.side FROM position_legs l
+                        JOIN positions p ON p.position_id = l.position_id
+                        WHERE p.status IN {ACTIVE_SQL}
+                        """
+                    ).fetchall()
+                }
+        if (venue.value, market_id, side.value) not in self._open_legs:
             return
         now = self.clock.now().isoformat()
         with self.repository.db.transaction() as cx:

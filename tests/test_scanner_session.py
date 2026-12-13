@@ -262,3 +262,21 @@ async def test_live_events_can_be_excluded(tmp_path, clock):
         s = make_settings(tmp_path, universe={"include_live_events": flag})
         res = await DiscoveryService(s, [FakeConnector(Venue.KALSHI, [live, pre])], clock).discover()
         assert {m.market_id for m in res.by_venue[Venue.KALSHI]} == expected
+
+
+async def test_failed_venue_refresh_keeps_previous_pairs(tmp_path, clock):
+    connectors = _connectors()
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"discovery_interval_seconds": 30})
+    assert (await scanner.scan_once())["approved"] == 1
+
+    async def broken():
+        raise RuntimeError("HTTP 429")
+        yield  # pragma: no cover
+
+    connectors[0].list_markets = broken
+    clock.advance(31)
+    await scanner.scan_once()
+    await scanner._refresh_task
+    after = await scanner.scan_once()
+    assert after["approved"] == 1  # last good match list still priced
+    assert scanner._universe["errors"]

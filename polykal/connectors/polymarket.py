@@ -21,7 +21,10 @@ from .http import ReadOnlyHttpClient
 log = logging.getLogger(__name__)
 
 WINDOW_HOURS = 240
-PREFETCH_TTL = 5.0  # seconds a batch-fetched book may be used
+# A batch snapshot serves the whole scan; books carry their real fetch
+# time, so risk.max_book_age_seconds still rejects stale ones.
+PREFETCH_TTL = 30.0
+BOOK_LEVELS = 100
 PAGE_SIZE = 500  # events per /events/keyset page (markets come nested)
 
 def _decode_list(value: Any) -> list[Any]:
@@ -79,7 +82,7 @@ class PolymarketConnector(MarketDataConnector):
         self.window_hours = window_hours
         self.include_sports = include_sports
         # Batch-fetched books, consumed once and only while fresh.
-        self._prefetched: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._prefetched: dict[str, tuple[float, dict[str, Any], datetime]] = {}
         self.gamma = ReadOnlyHttpClient(
             venue="polymarket-gamma",
             base_url=config.gamma_url,
@@ -293,9 +296,10 @@ class PolymarketConnector(MarketDataConnector):
             data = await self.clob.readonly_post_json(
                 "/books", [{"token_id": t} for t in chunk]
             )
+            fetched = datetime.now(timezone.utc)
             for item in data if isinstance(data, list) else []:
                 if isinstance(item, dict) and item.get("asset_id") in chunk:
-                    self._prefetched[str(item["asset_id"])] = (time.monotonic(), item)
+                    self._prefetched[str(item["asset_id"])] = (time.monotonic(), item, fetched)
 
         results = await asyncio.gather(*(one(c) for c in chunks), return_exceptions=True)
         failed = [r for r in results if isinstance(r, Exception)]
@@ -303,6 +307,9 @@ class PolymarketConnector(MarketDataConnector):
             log.warning("Polymarket batch books: %d of %d requests failed: %s",
                         len(failed), len(chunks), failed[0])
         return len(self._prefetched)
+
+    def discard_prefetched(self, market: NormalizedMarket) -> None:
+        self._prefetched.pop(market.yes_token or "", None)
 
     async def get_order_books(self, market: NormalizedMarket) -> dict[Side, OrderBook]:
         """Both sides from the YES token's book: the NO book is its mirror
@@ -323,18 +330,21 @@ class PolymarketConnector(MarketDataConnector):
         token = market.yes_token if side is Side.YES else market.no_token
         if not token:
             raise ValueError(f"Missing {side.value} token for {market.market_id}")
-        cached = self._prefetched.pop(token, None) if side is Side.YES else None
+        cached = self._prefetched.get(token) if side is Side.YES else None
         data = cached[1] if cached and time.monotonic() - cached[0] < PREFETCH_TTL else None
+        fetched_at = cached[2] if data is not None else None
         if data is None:
             data = await self.clob.get_json("/book", params={"token_id": token})
+        # Books can hold hundreds of 0.1c levels; pricing reads at most
+        # arbitrage.depth_levels (20), so keep the best 100.
         bids = sorted(
             self._parse_levels(data.get("bids", [])),
             key=lambda level: level.price, reverse=True,
-        )
+        )[:BOOK_LEVELS]
         asks = sorted(
             self._parse_levels(data.get("asks", [])),
             key=lambda level: level.price,
-        )
+        )[:BOOK_LEVELS]
         # The CLOB "timestamp" is when the book last changed, not when it was
         # served: a quiet book can be hours "old" yet current. Staleness is
         # judged from fetched_at instead.
@@ -346,7 +356,7 @@ class PolymarketConnector(MarketDataConnector):
             bids=bids,
             asks=asks,
             source_ts=source_ts,
-            fetched_at=datetime.now(timezone.utc),
+            fetched_at=fetched_at or datetime.now(timezone.utc),
         )
 
     async def get_market_result(self, market_id: str) -> str | None:
