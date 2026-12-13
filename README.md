@@ -196,9 +196,11 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
   pairs the matcher was not sure about. Set it to `false` to trade only certain matches.
   Opportunities with a net edge above `max_net_edge_pct` (15%) are still rejected as
   suspicious, which catches most mismatched pairs.
-- **Crypto up/down markets** on the two venues use
-  different price sources (e.g. CF Benchmarks vs Chainlink), so they are rejected until
-  you add a source equivalence.
+- **Crypto up/down markets** settle on different price feeds (Kalshi CF Benchmarks,
+  Polymarket Chainlink). On 900 recent 15-minute windows (BTC, ETH, XRP) the venues
+  disagreed 8 times, all when the price barely moved; 6 of those lose both legs of the
+  usual trade. These pairs therefore need `arbitrage.updown_min_net_edge_pct` (1%)
+  instead of the normal 0.1% minimum edge.
 - **Settlement** relies on each venue's public market result; if one venue never reports,
   the position stays open as awaiting settlement. A voided or postponed game that one
   venue settles 50/50 also stays open until you resolve it by hand.

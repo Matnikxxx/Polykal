@@ -164,3 +164,25 @@ def test_implausibly_large_edge_is_not_traded(tmp_path, clock):
              if o.direction == "A")
     assert not a.qualified
     assert any("suspicious" in r for r in a.reasons)
+
+
+def test_crypto_updown_pairs_need_the_higher_minimum_edge(tmp_path, clock):
+    engine = _engine(
+        tmp_path, clock,
+        fees={"kalshi": {"taker_rate": "0", "maker_rate": "0"},
+              "polymarket": {"unverified_fee_policy": "upper_bound",
+                             "unverified_upper_bound_rate": "0"}},
+        arbitrage={"slippage_buffer_ticks": 0},
+    )
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books(py="0.49", kn="0.505")  # direction A: ~0.5% edge, no fees
+
+    plain = {o.direction: o for o in engine.evaluate(_match(), k, p, books)}["A"]
+    assert Decimal("0.001") < plain.net_edge_pct < Decimal("0.01")
+    assert plain.status is OppStatus.EXECUTABLE
+
+    updown = _match().model_copy(update={"evidence": {"crypto_updown": True}})
+    gated = {o.direction: o for o in engine.evaluate(updown, k, p, books)}["A"]
+    assert gated.status is not OppStatus.EXECUTABLE
+    assert any("below the 0.01 threshold" in r for r in gated.reasons)

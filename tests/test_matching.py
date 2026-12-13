@@ -147,6 +147,7 @@ def test_crypto_up_down_windows_match_structurally(tmp_path, clock):
     )
     assert d.method == "structural"
     assert d.status is MatchStatus.APPROVED
+    assert d.evidence.get("crypto_updown") is True  # gets updown_min_net_edge_pct
     hourly = m.compare(
         _k("BTC price up in next 15 mins?", close=close),
         _p("Bitcoin Up or Down - December 10, 11AM-12PM ET", close=close),

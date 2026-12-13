@@ -514,6 +514,7 @@ class MarketMatcher:
         if structural:
             title_score = max(title_score, D("0.90"))
             reasons.append(structural_note)
+            evidence["crypto_updown"] = True  # engine applies updown_min_net_edge_pct
         elif structural_note:
             hard.append(structural_note)
 

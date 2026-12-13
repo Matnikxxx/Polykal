@@ -61,6 +61,8 @@ class RiskCfg(_M):
 
 class ArbitrageCfg(_M):
     min_net_edge_pct: Decimal = Decimal("0.001")
+    # Crypto up/down pairs settle on different price feeds (~0.7% both-lose).
+    updown_min_net_edge_pct: Decimal = Decimal("0.01")
     # Larger edges are almost always a mismatch (postponed game, different rules).
     max_net_edge_pct: Decimal = Decimal("0.15")
     max_contracts_per_opportunity: int = 2000

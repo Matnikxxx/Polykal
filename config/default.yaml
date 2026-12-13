@@ -43,6 +43,7 @@ risk:
 
 arbitrage:
   min_net_edge_pct: "0.001"          # net profit / required capital; default 0.1%
+  updown_min_net_edge_pct: "0.01"    # crypto up/down: feeds differ, ~0.7% of windows both legs lose
   max_net_edge_pct: "0.15"           # bigger edges are flagged suspicious, not traded
   max_contracts_per_opportunity: 2000
   depth_levels: 20                   # order-book levels examined per side
