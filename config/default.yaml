@@ -6,13 +6,15 @@
 mode: paper
 
 runtime:
-  scan_interval_seconds: 20          # overridden by the workflow input
+  scan_interval_seconds: 5           # overridden by the workflow input
   max_concurrent_book_fetches: 8     # parallel order-book requests
   stop_file: data/STOP               # create this file to stop after the current scan
   log_level: INFO
   log_dir: logs                      # logs/polykal.jsonl (structured) + session.log
-  discovery_interval_seconds: 300    # full market paging + matching; faster scans re-price cached pairs only
-  max_matches_per_scan: 250          # approved pairs priced per scan; excess marks the scan partial
+  discovery_interval_seconds: 30     # re-read markets + re-match in the background (~15 s); scans re-price cached pairs
+  max_matches_per_scan: 8000         # approved pairs priced per scan; excess marks the scan partial
+  cold_pair_margin: "0.03"           # pairs >3% from an arb are re-priced in rotation...
+  cold_pair_every_scans: 4           # ...each one every 4th scan (1 = every pair every scan)
   stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 
 database:
@@ -23,26 +25,28 @@ capital:
   reporting_currency: USD
 
 risk:
-  max_risk_per_trade_pct: "0.01"     # capital per opportunity as a fraction of capital
+  max_risk_per_trade_pct: "0.02"     # capital per opportunity as a fraction of capital
   max_capital_per_opportunity: "50.00"  # absolute cap per opportunity (the lower cap wins)
   max_position_contracts: 500        # contracts per position
-  max_concurrent_positions: 2        # simultaneous open arbitrage positions
-  max_total_exposure_pct: "0.40"     # invested capital / capital
-  max_platform_exposure_pct: "0.30"  # invested capital on one venue / capital
+  max_concurrent_positions: 50       # simultaneous open arbitrage positions
+  max_total_exposure_pct: "0.90"     # invested capital / capital
+  max_platform_exposure_pct: "0.60"  # invested capital on one venue / capital
   max_unhedged_exposure_pct: "0.02"  # cost of unhedged contracts / capital; new trades stop above it
   max_daily_loss_pct: "0.05"         # equity drop since the first snapshot of the UTC day
   max_drawdown_pct: "0.15"           # equity drop from the high-water mark
   min_contracts_per_trade: 1
-  min_net_profit: "0.05"             # dollars of expected net profit at the approved size
+  min_net_profit: "0.01"             # dollars of expected net profit at the approved size
   max_slippage_pct: "0.02"           # depth slippage / required capital
-  max_spread: "0.10"                 # bid-ask spread on either leg
+  max_spread: "0.25"                 # bid-ask spread on either leg (thin sports books are wide)
   duplicate_cooldown_seconds: 900    # same pair+direction cannot re-enter within this window
   max_book_age_seconds: 8            # older books are rejected as stale
   min_leg_liquidity_contracts: 5
   recovery_timeout_seconds: 300      # after this, unhedged exposure is force-recovered
 
 arbitrage:
-  min_net_edge_pct: "0.005"          # net profit / required capital; default 0.5%
+  min_net_edge_pct: "0.001"          # net profit / required capital; default 0.1%
+  updown_min_net_edge_pct: "0.01"    # crypto up/down: feeds differ, ~0.7% of windows both legs lose
+  max_net_edge_pct: "0.15"           # bigger edges are flagged suspicious, not traded
   max_contracts_per_opportunity: 2000
   depth_levels: 20                   # order-book levels examined per side
   slippage_buffer_ticks: 1           # extra ticks per leg reserved as a cost buffer
@@ -51,8 +55,8 @@ arbitrage:
 
 fees:
   kalshi:
-    taker_rate: "0.07"               # fee = ceil_cent(rate * C * P * (1 - P))
-    maker_rate: "0.0025"
+    taker_rate: "0.00"               # fees off (real Kalshi taker rate is 0.07): fee = ceil_cent(rate * C * P * (1 - P))
+    maker_rate: "0.00"
     per_series_taker_rate: {}        # e.g. {KXBTCD: "0.035"}
     settlement_fee_per_contract: "0.00"
   polymarket:
@@ -61,7 +65,7 @@ fees:
     per_category_taker_rate: {}      # verified per-category rates count as reliable
     gas_cost_per_trade: "0.00"
     unverified_fee_policy: upper_bound   # reject | upper_bound
-    unverified_upper_bound_rate: "0.10"  # conservative rate when the fee is unverified
+    unverified_upper_bound_rate: "0.00"  # fees off; set e.g. "0.10" for a conservative estimate
   fx:
     usd_per_quote: {USD: "1.00"}
 
@@ -76,6 +80,7 @@ matching:
   manual_mappings_file: config/mappings.yaml   # reviewed mappings (approved / inverted)
   min_auto_confidence: "0.80"
   title_similarity_review_threshold: "0.86"
+  auto_approve_review: true          # trade review pairs too; differing names/numbers and ambiguous pairs stay in review
 
 execution:
   mode: automatic
@@ -101,16 +106,17 @@ connectors:
   kalshi:
     base_url: https://api.elections.kalshi.com/trade-api/v2
     page_limit: 1000
-    max_pages: 40                    # reaching it marks discovery incomplete
-    requests_per_second: 8
+    max_pages: 300                   # reaching it marks discovery incomplete
+    requests_per_second: 15
     timeout_seconds: 12
-    max_retries: 4
+    max_retries: 8                   # Kalshi answers 429 under load; back off and retry
+    full_refresh_seconds: 600        # full re-read; in between only new markets (~1 s)
   polymarket:
     gamma_url: https://gamma-api.polymarket.com
     clob_url: https://clob.polymarket.com
-    page_limit: 500                  # capped at 100 per keyset page
-    max_pages: 40
-    requests_per_second: 8
+    page_limit: 500                  # events per /events/keyset page
+    max_pages: 300
+    requests_per_second: 15
     timeout_seconds: 12
     max_retries: 4
 
@@ -126,7 +132,8 @@ universe:
   include_sports: true               # sports game markets (moneyline) on both venues
 
 sports:
-  # Auto-approved when league, both teams and game date match on both venues.
-  # NFL is left out: ties are possible and venues may settle a tie differently.
-  auto_approve_leagues: [NBA, NHL, MLB]
+  # Game winner markets in every sport/league both venues list are matched by
+  # participants + date and auto-approved. List sports here to force review,
+  # e.g. [KXNFL, nfl] (Kalshi league base or Polymarket league prefix).
+  review_sports: []
   trust_official_results: true       # league result decides both venues; source URLs may differ

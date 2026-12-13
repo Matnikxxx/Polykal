@@ -73,6 +73,13 @@ class NormalizedMarket(Base):
     yes_label: str | None = None
     no_label: str | None = None
     slug: str | None = None
+    # Sports metadata (Polymarket game events): market type, kickoff, teams,
+    # and the outcome a Yes/No market is about (e.g. "Arsenal", "Draw (...)").
+    sports_type: str | None = None
+    game_start: datetime | None = None
+    participants: list[str] = Field(default_factory=list)
+    group_label: str | None = None
+    line: Decimal | None = None  # spread / total line (Polymarket "line")
     fetched_at: datetime
 
     @property

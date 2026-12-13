@@ -141,3 +141,17 @@ async def test_equity_snapshot_and_drawdown(tmp_path, clock):
     value = acct.snapshot("s1")
     assert value["drawdown"] == Decimal("0.1")
     assert _metrics(repo)["max_drawdown"] == Decimal("0.1")
+
+
+async def test_mark_updates_only_held_legs_and_sees_new_positions(tmp_path, clock):
+    settings, repo, executor, acct = _env(tmp_path, clock)
+    acct.mark(Venue.KALSHI, "NOT-HELD", Side.YES, Decimal("0.40"))  # caches: nothing held
+    opp, books = make_opportunity(settings, clock)
+    trade = await executor.execute(opp, 10, books)
+    position_id = acct.record(opp, trade, "s1")
+    leg = repo.position_legs(position_id)[0]
+    acct.mark(Venue(leg["venue"]), leg["market_id"], Side(leg["side"]), Decimal("0.33"))
+    marked = {l["leg"]: l["mark_price"] for l in repo.position_legs(position_id)}
+    assert marked[leg["leg"]] == "0.33"  # the cache was refreshed by the new position
+    acct.mark(Venue.KALSHI, "NOT-HELD", Side.YES, Decimal("0.40"))
+    assert len(repo.db.query_all("SELECT * FROM position_legs WHERE mark_price IS NOT NULL")) == 1

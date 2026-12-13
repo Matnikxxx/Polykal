@@ -16,16 +16,20 @@ class _M(BaseModel):
 
 
 class RuntimeCfg(_M):
-    scan_interval_seconds: int = 20
+    scan_interval_seconds: int = 5
     max_concurrent_book_fetches: int = 8
     stop_file: str = "data/STOP"
     log_level: str = "INFO"
     log_dir: str = "logs"
     # Upper bound on approved matches whose books are fetched per scan.
-    max_matches_per_scan: int = 250
+    max_matches_per_scan: int = 8000
+    # Pairs further than cold_pair_margin from an arb are re-priced every
+    # cold_pair_every_scans scans instead of every scan (1 = price all, always).
+    cold_pair_margin: Decimal = Decimal("0.03")
+    cold_pair_every_scans: int = 4
     # Full market paging + matching runs this often; faster scans only
     # re-price the cached approved pairs.
-    discovery_interval_seconds: int = 300
+    discovery_interval_seconds: int = 30
     # Seconds a stop request waits for the in-flight scan before cancelling it.
     stop_grace_seconds: float = 5.0
 
@@ -40,9 +44,9 @@ class CapitalCfg(_M):
 
 
 class RiskCfg(_M):
-    max_risk_per_trade_pct: Decimal = Decimal("0.01")
-    max_concurrent_positions: int = 2
-    max_total_exposure_pct: Decimal = Decimal("0.40")
+    max_risk_per_trade_pct: Decimal = Decimal("0.02")
+    max_concurrent_positions: int = 50
+    max_total_exposure_pct: Decimal = Decimal("0.90")
     max_unhedged_exposure_pct: Decimal = Decimal("0.02")
     max_daily_loss_pct: Decimal = Decimal("0.05")
     max_drawdown_pct: Decimal = Decimal("0.15")
@@ -52,15 +56,19 @@ class RiskCfg(_M):
     min_leg_liquidity_contracts: int = 5
     max_capital_per_opportunity: Decimal = Decimal("50.00")
     max_position_contracts: int = 500
-    max_platform_exposure_pct: Decimal = Decimal("0.30")
-    min_net_profit: Decimal = Decimal("0.05")
+    max_platform_exposure_pct: Decimal = Decimal("0.60")
+    min_net_profit: Decimal = Decimal("0.01")
     max_slippage_pct: Decimal = Decimal("0.02")
-    max_spread: Decimal = Decimal("0.10")
+    max_spread: Decimal = Decimal("0.25")
     recovery_timeout_seconds: int = 300
 
 
 class ArbitrageCfg(_M):
-    min_net_edge_pct: Decimal = Decimal("0.005")
+    min_net_edge_pct: Decimal = Decimal("0.001")
+    # Crypto up/down pairs settle on different price feeds (~0.7% both-lose).
+    updown_min_net_edge_pct: Decimal = Decimal("0.01")
+    # Larger edges are almost always a mismatch (postponed game, different rules).
+    max_net_edge_pct: Decimal = Decimal("0.15")
     max_contracts_per_opportunity: int = 2000
     depth_levels: int = 20
     slippage_buffer_ticks: int = 1
@@ -70,8 +78,8 @@ class ArbitrageCfg(_M):
 
 
 class KalshiFeeCfg(_M):
-    taker_rate: Decimal = Decimal("0.07")
-    maker_rate: Decimal = Decimal("0.0025")
+    taker_rate: Decimal = Decimal("0")
+    maker_rate: Decimal = Decimal("0")
     per_series_taker_rate: dict[str, Decimal] = Field(default_factory=dict)
     settlement_fee_per_contract: Decimal = Decimal("0")
 
@@ -84,7 +92,7 @@ class PolymarketFeeCfg(_M):
     # When the fee for a market is not verified: reject it, or price it with a
     # conservative upper-bound rate so any reported edge survives the real fee.
     unverified_fee_policy: Literal["reject", "upper_bound"] = "upper_bound"
-    unverified_upper_bound_rate: Decimal = Decimal("0.10")
+    unverified_upper_bound_rate: Decimal = Decimal("0")
 
 
 class FxCfg(_M):
@@ -110,6 +118,9 @@ class MatchingCfg(_M):
     manual_mappings_file: str = "config/mappings.yaml"
     min_auto_confidence: Decimal = Decimal("0.80")
     title_similarity_review_threshold: Decimal = Decimal("0.86")
+    # Trade "review" pairs automatically too (owner's choice). Pairs whose
+    # titles differ in names/numbers, or that are ambiguous, stay in review.
+    auto_approve_review: bool = True
 
 
 class ExecutionCfg(_M):
@@ -143,18 +154,19 @@ class RecoveryCfg(_M):
 class KalshiConnCfg(_M):
     base_url: str = "https://api.elections.kalshi.com/trade-api/v2"
     page_limit: int = 1000
-    max_pages: int = 40
-    requests_per_second: float = 8
+    max_pages: int = 300
+    requests_per_second: float = 15
     timeout_seconds: float = 12
-    max_retries: int = 4
+    max_retries: int = 8  # Kalshi throttles /markets hard (429)
+    full_refresh_seconds: float = 600  # in between, only newly created markets are read
 
 
 class PolyConnCfg(_M):
     gamma_url: str = "https://gamma-api.polymarket.com"
     clob_url: str = "https://clob.polymarket.com"
     page_limit: int = 500
-    max_pages: int = 40
-    requests_per_second: float = 8
+    max_pages: int = 300
+    requests_per_second: float = 15
     timeout_seconds: float = 12
     max_retries: int = 4
 
@@ -177,8 +189,9 @@ class UniverseCfg(_M):
 
 
 class SportsCfg(_M):
-    # Leagues whose games cannot end tied: auto-approved when everything matches.
-    auto_approve_leagues: list[str] = Field(default_factory=lambda: ["NBA", "NHL", "MLB"])
+    # Every matched game is auto-approved except these sports (Kalshi series
+    # base like KXNFL, or Polymarket league prefix like nfl), which go to review.
+    review_sports: list[str] = Field(default_factory=list)
     # Sports settle on the official league result, so differing source URLs
     # on the two venues do not block a sports match.
     trust_official_results: bool = True

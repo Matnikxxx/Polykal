@@ -68,9 +68,10 @@ async def test_incomplete_discovery_marks_scan_partial(tmp_path, clock):
 
 async def test_unhedged_position_recovered_after_timeout(tmp_path, clock):
     eval_book = book(Venue.KALSHI, "K", Side.NO, [("0.50", 100)], bids=[("0.45", 500)])
+    # Books are read: scan, live re-check before trading, second leg.
     empty = book(Venue.KALSHI, "K", Side.NO, [], bids=[])
     scanner = _scanner(
-        tmp_path, clock, _connectors(kalshi_no=[eval_book, empty]),
+        tmp_path, clock, _connectors(kalshi_no=[eval_book, eval_book, empty]),
         recovery={"policy": "wait"},
     )
     await scanner.scan_once()
@@ -194,7 +195,34 @@ async def test_fast_scans_reuse_discovery_until_interval(tmp_path, clock):
     assert connectors[0].book_calls > calls_after_first  # books re-fetched every scan
     clock.advance(300)
     await scanner.scan_once()
+    await scanner._refresh_task  # refresh runs in the background
     assert pages["n"] == 2
+
+
+async def test_slow_rediscovery_does_not_block_price_scans(tmp_path, clock):
+    import asyncio
+    connectors = _connectors()
+    release = asyncio.Event()
+    original = connectors[0].list_markets
+    first = {"done": False}
+
+    async def slow():
+        if first["done"]:
+            await release.wait()  # second discovery hangs until released
+        first["done"] = True
+        async for m in original():
+            yield m
+
+    connectors[0].list_markets = slow
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"discovery_interval_seconds": 60})
+    await scanner.scan_once()
+    clock.advance(61)
+    result = await asyncio.wait_for(scanner.scan_once(), timeout=5)
+    assert result["approved"] == 1  # cached pair still priced
+    assert not scanner._refresh_task.done()
+    release.set()
+    await scanner._refresh_task
+    assert scanner._discovered_at == clock.now()
 
 
 async def test_cached_pairs_drop_once_expired(tmp_path, clock):
@@ -235,3 +263,65 @@ async def test_live_events_can_be_excluded(tmp_path, clock):
         s = make_settings(tmp_path, universe={"include_live_events": flag})
         res = await DiscoveryService(s, [FakeConnector(Venue.KALSHI, [live, pre])], clock).discover()
         assert {m.market_id for m in res.by_venue[Venue.KALSHI]} == expected
+
+
+async def test_failed_venue_refresh_keeps_previous_pairs(tmp_path, clock):
+    connectors = _connectors()
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"discovery_interval_seconds": 30})
+    assert (await scanner.scan_once())["approved"] == 1
+
+    async def broken():
+        raise RuntimeError("HTTP 429")
+        yield  # pragma: no cover
+
+    connectors[0].list_markets = broken
+    clock.advance(31)
+    await scanner.scan_once()
+    await scanner._refresh_task
+    after = await scanner.scan_once()
+    assert after["approved"] == 1  # last good match list still priced
+    assert scanner._universe["errors"]
+
+
+def test_far_from_arb_pairs_are_priced_in_rotation(tmp_path, clock):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    scanner = _scanner(tmp_path, clock, _connectors())
+    k = market(Venue.KALSHI, "K", TITLE)
+    p = market(Venue.POLYMARKET, "P", TITLE)
+    pairs = [(SimpleNamespace(match_id=f"m{i}"), k.model_copy(update={"market_id": f"K{i}"}),
+              p.model_copy(update={"market_id": f"P{i}"})) for i in range(40)]
+    scanner._pair_edge.update({f"m{i}": Decimal("-0.10") for i in range(30)})  # far
+    scanner._pair_edge["m30"] = Decimal("-0.01")  # near an arb: every scan
+    seen = {f"m{i}": 0 for i in range(40)}
+    for _ in range(4):
+        for d, _, _ in scanner._due_pairs(pairs):
+            seen[d.match_id] += 1
+    assert all(seen[f"m{i}"] == 1 for i in range(30))  # once per 4 scans
+    assert all(seen[f"m{i}"] == 4 for i in range(30, 40))  # near or never priced
+
+
+async def test_unchanged_no_edge_books_are_not_repriced(tmp_path, clock):
+    connectors = _connectors(kalshi_no=book(Venue.KALSHI, "K", Side.NO, [("0.70", 100)]))
+    version = {"v": 1}
+    for c in connectors:
+        c.book_signature = lambda m: version["v"]
+    scanner = _scanner(tmp_path, clock, connectors, runtime={"cold_pair_every_scans": 1})
+    first = await scanner.scan_once()
+    assert first["executed"] == 0 and first["opportunities"] > 0
+    calls = connectors[0].book_calls
+    second = await scanner.scan_once()
+    assert second.get("unchanged") == 1 and connectors[0].book_calls == calls
+    version["v"] = 2  # a book changed: priced again
+    third = await scanner.scan_once()
+    assert not third.get("unchanged") and connectors[0].book_calls > calls
+
+
+async def test_edge_gone_on_live_recheck_is_not_traded(tmp_path, clock):
+    # Scan snapshot shows 0.40 + 0.50; by trade time Kalshi NO is 0.65 (no arb).
+    good = book(Venue.KALSHI, "K", Side.NO, [("0.50", 100)], bids=[("0.45", 500)])
+    moved = book(Venue.KALSHI, "K", Side.NO, [("0.65", 100)], bids=[("0.45", 500)])
+    scanner = _scanner(tmp_path, clock, _connectors(kalshi_no=[good, moved, moved]))
+    result = await scanner.scan_once()
+    assert result["executed"] == 0
+    assert _q(scanner, "SELECT * FROM trades") == []

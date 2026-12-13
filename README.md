@@ -20,11 +20,14 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    *inverted* pair and sent to review. Short-duration crypto up/down markets match
    structurally (same asset, same window length, same close). Sports game winner markets
    match by league, both teams and game date (see *Sports* below). Ambiguous pairs (one
-   market matching two) go to review. Every decision stores its reasons.
+   market matching two) go to review. With `matching.auto_approve_review: true` (the
+   default) every other review pair is traded too, except pairs whose distinctive terms
+   differ, doubleheaders and sports listed in `sports.review_sports`. Every decision stores
+   its reasons.
 4. **Pricing.** For each approved pair both directions are priced (YES Poly + NO Kalshi,
    YES Kalshi + NO Poly; YES+YES / NO+NO for inverted pairs) by walking real order-book
    depth with a liquidity haircut. The quantity chosen is the one with the highest net
-   profit that still clears `min_net_edge_pct` (default 0.5%). Reported per opportunity:
+   profit that still clears `min_net_edge_pct` (default 0.1%). Reported per opportunity:
    combined cost, gross profit, fees, spread, depth slippage, liquidity, net profit, ROI,
    max executable quantity, required capital and remaining exposure.
 5. **Risk.** Every limit below must pass; the rejection reason is stored.
@@ -46,11 +49,11 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
 2. Open **Actions → PolyKal Paper Session → Run workflow**.
 3. Set the inputs (defaults in brackets) and press **Run workflow**:
    - `session_minutes` [30], 1–330
-   - `scan_interval_seconds` [60], minimum 2: how often approved pairs are re-priced
-   - `discovery_interval_seconds` [300]: how often all markets are re-downloaded and
-     re-matched; price scans in between reuse the last match list
+   - `scan_interval_seconds` [5], minimum 2: how often approved pairs are re-priced
+   - `discovery_interval_seconds` [30]: how often markets are re-read and re-matched in
+     the background; price scans in between reuse the last match list
    - `collect_samples` [false]: save real sports market samples (see *Sports*)
-   - `min_net_edge_pct` [0.005]
+   - `min_net_edge_pct` [0.001]
    - `max_capital_per_opportunity` [50]
    - `recovery_policy` [auto]: auto | complete | reduce | wait
    - `restore_state` [true]: `false` starts a brand-new paper account
@@ -69,30 +72,102 @@ run waits in the queue and starts from the first run's saved state.
 
 ## Speed
 
-Discovery (downloading every market and matching) is slow, so it runs only every
-`discovery_interval_seconds`. Between discoveries each scan re-prices the cached approved
-pairs concurrently, with one Kalshi request per market for both sides. Expired pairs drop
-out of the cache. Pre-game and live (in-play) markets are both scanned; set
-`universe.include_live_events: false` to skip events that have started.
+Measured live (December 2026, about 109k Kalshi and 80k Polymarket markets):
+
+| Step | First time | Every refresh after |
+|---|---|---|
+| Read Kalshi | 30–55 s | about 2 s |
+| Read Polymarket | about 13 s | about 13 s |
+| Match | about 30–40 s | about 3 s |
+| Price approved pairs (about 6,800 pairs with player props) | 100–180 s | 4–7 s |
+
+The first scan comes about 1.5–3 minutes after start. In a live 6-minute run the gap
+between scans was 6–15 s (median 9 s); it is longest while a background refresh runs.
+
+- **Discovery** reads every open market in parallel time slices (by close time): Kalshi
+  `/markets` with parlays excluded, Polymarket `/events/keyset` with 500 events per page.
+  Kalshi throttles hard (HTTP 429 above about 3 large pages a second), so the full Kalshi
+  read cannot go much faster. Between full reads (every
+  `connectors.kalshi.full_refresh_seconds`, default 600) only Kalshi markets created
+  since the last read are fetched (`min_created_ts`); markets past their close time are
+  dropped.
+- **Matching** is incremental: a Kalshi market whose details did not change keeps its
+  previous result and is compared only with new or changed Polymarket markets. Sports
+  games are looked up through a team-name index.
+- **Background refresh.** After the first scan, discovery and matching re-run in the
+  background every `discovery_interval_seconds`. Price scans never wait for them.
+- **Price scans** start every `scan_interval_seconds` (default 5), counted start to
+  start. A scan that takes longer than the interval is followed at once by the next.
+- **Hot and cold pairs.** Pairs with no known price yet, pairs within
+  `runtime.cold_pair_margin` (default 3%) of an arbitrage, and pairs with an open
+  position are priced every scan. Pairs further away are priced every
+  `runtime.cold_pair_every_scans` scans (default 4), in rotation.
+- **Unchanged books.** A pair with no edge whose two order books have not changed since
+  its last pricing is skipped.
+- **Live re-check before every trade.** Scan prices come from one batch snapshot and can
+  be seconds old. Before a paper trade both books are read again live and the
+  opportunity is re-priced. It trades only if the same direction still passes every
+  rule; otherwise it is counted as rejected (`gone_on_recheck`).
+- Order books are fetched in batches: Order books are fetched in batches: one Kalshi request per 100
+  markets (`/markets/orderbooks`) and one Polymarket request per 500 (read-only
+  `POST /books`). The Polymarket NO book is the mirror of the YES book, so one book per
+  market is enough.
+- Pre-game and live (in-play) markets are both scanned. Set
+  `universe.include_live_events: false` to skip events that have started.
 
 ## Sports
 
-Game winner (moneyline) markets for NBA, NFL, MLB and NHL are matched when both venues
-name the same league, the same two teams and the same game date (US Eastern time).
-- Kalshi: league and date from the `KX<LEAGUE>GAME-<YYMMMDD>` ticker, teams from the
-  title, the YES team from `yes_sub_title` (or the ticker suffix).
-- Polymarket: two named outcomes (e.g. `Lakers` / `Celtics`); the first outcome is treated
-  as YES. League and date come from the slug, else from the close time.
-- If both venues' YES team is the same the pair is *same* polarity, otherwise *inverted*.
-- NBA, NHL and MLB are auto-approved (`sports.auto_approve_leagues`). NFL goes to review:
-  a tie can settle differently per venue. Doubleheaders and two candidates for one game
-  also go to review.
+Game winner (moneyline), spread and total (over/under) markets in every sport and league
+both venues list are matched.
+That includes soccer (EPL, La Liga, Bundesliga, Serie A, Ligue 1, Brasileirão, MLS,
+Liga Portugal, UCL, UEL and more, men's and women's), tennis (ATP, WTA, Challenger, ITF),
+basketball (NBA, WNBA, EuroLeague, NCAA and more), hockey, baseball, American football,
+cricket and esports.
+
+- **Kalshi.** Each outcome of a game is its own market (`KX…GAME-26DEC26AVLLEE-AVL`,
+  `…-TIE`). The two participants come from the event's sibling markets; the date comes
+  from the ticker. Spread events (`KX…SPREAD-…`, "Houston wins by over 8.5 points") and
+  total events (`KX…TOTAL-…`, "Over 250.5 points") take their participants from the
+  same game's winner event.
+- **Polymarket.** Game events carry `sportsMarketType` (moneyline, spreads, totals, …),
+  the team names, the line and the kickoff time. Two-way sports have one market with the two names as outcomes. Three-way
+  sports (soccer) have a Yes/No market per team plus a draw market.
+- **One game, many events.** Polymarket splits a soccer game into several events
+  (winner, spreads, corners, halftime...). Markets are grouped by league, teams and
+  kick-off time, so they still count as one game.
+- **Sport check.** Each Kalshi league's Polymarket sport is learned from clean matches;
+  a candidate from another sport with the same city names (NHL Vegas–Toronto vs Call of
+  Duty FaZe–Toronto) is dropped. Kalshi first-half, quarter and period markets are never
+  paired with full-game markets.
+- **A pair needs all of:** the same two participants (names compared loosely, e.g.
+  "Man City" = "Manchester City FC"; US leagues also map city to nickname), game dates
+  within 1 day, the same market kind and the same YES outcome. Team-win pairs with
+  team-win; draw pairs with draw. A game that can end in a draw on one venue but not the
+  other is never paired. Spreads pair only on the same line and the same favoured team
+  ("Hornets -2.5" = "Hornets wins by over 2.5"). Totals pair on the same line; Over vs
+  Under pairs inverted.
+- **Auto-approval.** Every matched game is auto-approved. List sports in
+  `sports.review_sports` (e.g. `[KXNFL, nfl]`) to send them to review instead. Two
+  candidate games between the same participants around the same date (doubleheaders)
+  always go to review.
+- **Player props** (NBA, WNBA, NFL, college, soccer and other leagues both venues list):
+  points, rebounds, assists, threes, steals, blocks, passing / receiving / rushing
+  yards, receptions, passing touchdowns, anytime and 2+ touchdowns, and goals. Kalshi
+  "Name: N+ points" is the same as Polymarket "Name: Points O/U N−0.5" Over. A prop pairs
+  only with the same player (accents, punctuation and Jr/Sr/II/III ignored), the same
+  stat, the same line and the same game. Polymarket yes/no touchdown and goal-scorer
+  markets take their line from the market type (anytime = 0.5, 2+ = 1.5). On both venues
+  a player who does not play resolves No / Under. Check the exact scope before relying
+  on touchdown props: Polymarket's rules leave out defensive and special-teams
+  touchdowns.
+- **Not matched yet:** corners, halves and other game markets. They are
+  downloaded but the two venues word them too differently to pair safely. Translated
+  team names (e.g. "Munich" vs "München") are not matched.
 - Turn sports off with `universe.include_sports: false`.
 
-The venue payload formats above were written from public documentation and could not be
-checked against live data while building. Run the workflow once with
-`collect_samples: true`: `reports/samples/summary.json` in the report artifact shows how
-many sports markets were parsed and paired, with examples of any that were not.
+`collect_samples: true` runs `scripts/sample_markets.py` before the session. Its
+`reports/samples/summary.json` shows how many games were found on each venue, how many
+were paired, and examples of the ones that were not.
 
 ## Reviewing matches
 
@@ -136,13 +211,24 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
 
 ## Limitations
 
-- **Polymarket fees.** The default `unverified_fee_policy: upper_bound` prices
-  Polymarket legs at a conservative 10% symmetric rate unless you configure a verified
-  per-category rate. Set `reject` to require verified fees only.
-- **Equivalence is conservative.** Most cross-venue pairs land in review rather than
-  auto-approval; that is deliberate. Crypto up/down markets on the two venues use
-  different price sources (e.g. CF Benchmarks vs Chainlink), so they are rejected until
-  you add a source equivalence.
+- **Big gaps are blocked on purpose.** An edge above `arbitrage.max_net_edge_pct` (15%)
+  is flagged as suspicious and not traded. Seen live: Polymarket priced a Czech league
+  draw at 99% while Kalshi priced it at 23%. Gaps like that mean the venues disagree on
+  the rules or on what happened (e.g. a moved or already-played game), not free money.
+- **Fees are off by default** (`fees.kalshi.taker_rate: "0.00"`,
+  `fees.polymarket.unverified_upper_bound_rate: "0.00"`), at the owner's request. Real
+  Kalshi taker fees are `0.07 × C × P × (1 − P)` (about 1.75¢ per contract at 50¢), so
+  paper profit overstates what live trading would earn. Restore `taker_rate: "0.07"` for
+  realistic numbers.
+- **Auto-approving review pairs trades look-alikes.** `auto_approve_review: true` trades
+  pairs the matcher was not sure about. Set it to `false` to trade only certain matches.
+  Opportunities with a net edge above `max_net_edge_pct` (15%) are still rejected as
+  suspicious, which catches most mismatched pairs.
+- **Crypto up/down markets** settle on different price feeds (Kalshi CF Benchmarks,
+  Polymarket Chainlink). On 900 recent 15-minute windows (BTC, ETH, XRP) the venues
+  disagreed 8 times, all when the price barely moved; 6 of those lose both legs of the
+  usual trade. These pairs therefore need `arbitrage.updown_min_net_edge_pct` (1%)
+  instead of the normal 0.1% minimum edge.
 - **Settlement** relies on each venue's public market result; if one venue never reports,
   the position stays open as awaiting settlement. A voided or postponed game that one
   venue settles 50/50 also stays open until you resolve it by hand.

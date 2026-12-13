@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
@@ -36,3 +38,17 @@ class MarketDataConnector(ABC):
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
         await self.close()
+
+
+# Close-time slice edges in hours: denser near "now", where most markets close.
+_SLICE_EDGES_HOURS = (0, 3, 6, 12, 24, 48, 96, 168, 336, 720, 1440)
+
+
+def time_slices(now: datetime, window_hours: int) -> list[tuple[datetime, datetime]]:
+    """Split [now, now + window] so each slice can be paged concurrently:
+    a single cursor chain is sequential and was the discovery bottleneck."""
+    edges = [h for h in _SLICE_EDGES_HOURS if h < window_hours] + [window_hours]
+    return [
+        (now + timedelta(hours=a), now + timedelta(hours=b))
+        for a, b in zip(edges, edges[1:])
+    ]

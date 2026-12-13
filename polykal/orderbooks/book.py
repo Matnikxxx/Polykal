@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from ..core.models import BookLevel, OrderBook
-from ..core.money import D
+from ..core.money import D, ONE, ZERO
 
 TICK = Decimal("0.01")
 
@@ -28,7 +28,7 @@ class DepthQuote:
     def slippage(self) -> Decimal:
         """Cost above the top-of-book price caused by walking the depth."""
         if self.filled_qty <= 0:
-            return D(0)
+            return ZERO
         return self.gross_cost - self.top_price * self.filled_qty
 
 
@@ -36,12 +36,12 @@ def normalise_book(book: OrderBook, depth_levels: int = 20) -> OrderBook:
     bids = [
         level
         for level in book.bids
-        if D(0) <= level.price <= D(1) and level.size > 0
+        if ZERO <= level.price <= ONE and level.size > 0
     ]
     asks = [
         level
         for level in book.asks
-        if D(0) <= level.price <= D(1) and level.size > 0
+        if ZERO <= level.price <= ONE and level.size > 0
     ]
 
     bids.sort(key=lambda level: level.price, reverse=True)
@@ -60,7 +60,7 @@ def validate_book(
     """Return a rejection reason, or None when the book is usable."""
     if not book.asks:
         return "No asks available"
-    if any(not (D(0) < lvl.price < D(1)) for lvl in book.asks):
+    if any(not (ZERO < lvl.price < ONE) for lvl in book.asks):
         return "Ask price outside (0, 1)"
     if book.best_bid and book.best_bid.price >= book.best_ask.price:
         return "Crossed or locked book"
@@ -87,10 +87,10 @@ def _walk(
         raise ValueError("qty must be positive")
 
     remaining = D(qty)
-    filled = D(0)
-    gross = D(0)
-    top_price = D(0)
-    worst_price = D(0)
+    filled = ZERO
+    gross = ZERO
+    top_price = ZERO
+    worst_price = ZERO
     levels_used: list[tuple[str, str]] = []
 
     for level in levels:
@@ -98,8 +98,8 @@ def _walk(
             break
 
         price = level.price + sign * D(extra_ticks) * tick_size
-        price = max(D(0), min(D(1), price))
-        available = max(D(0), level.size * available_fraction)
+        price = max(ZERO, min(ONE, price))
+        available = max(ZERO, level.size * available_fraction)
         take = min(remaining, available)
 
         if take <= 0:
@@ -114,7 +114,7 @@ def _walk(
         worst_price = price
         levels_used.append((str(price), str(take)))
 
-    vwap = gross / filled if filled > 0 else D(0)
+    vwap = gross / filled if filled > 0 else ZERO
 
     return DepthQuote(
         requested_qty=qty,
@@ -133,7 +133,7 @@ def quote_buy(
     *,
     extra_ticks: int = 0,
     tick_size: Decimal = TICK,
-    available_fraction: Decimal = D(1),
+    available_fraction: Decimal = ONE,
 ) -> DepthQuote:
     """Walk the asks. gross_cost is what buying qty contracts would cost."""
     return _walk(
@@ -152,7 +152,7 @@ def quote_sell(
     *,
     extra_ticks: int = 0,
     tick_size: Decimal = TICK,
-    available_fraction: Decimal = D(1),
+    available_fraction: Decimal = ONE,
 ) -> DepthQuote:
     """Walk the bids. gross_cost is the proceeds of selling qty contracts."""
     return _walk(
@@ -167,16 +167,16 @@ def quote_sell(
 
 def available_quantity(
     book: OrderBook,
-    available_fraction: Decimal = D(1),
+    available_fraction: Decimal = ONE,
 ) -> int:
-    return int(sum((lvl.size * available_fraction for lvl in book.asks), D(0)))
+    return int(sum((lvl.size * available_fraction for lvl in book.asks), ZERO))
 
 
 def executable_quantity(
     first: OrderBook,
     second: OrderBook,
     maximum: int,
-    available_fraction: Decimal = D(1),
+    available_fraction: Decimal = ONE,
 ) -> int:
     if maximum <= 0:
         return 0
@@ -193,10 +193,10 @@ def executable_quantity(
 
 def depth_breakpoints(
     book: OrderBook,
-    available_fraction: Decimal = D(1),
+    available_fraction: Decimal = ONE,
 ) -> list[int]:
     """Cumulative executable sizes at each ask level (candidate quantities)."""
-    total = D(0)
+    total = ZERO
     points: list[int] = []
     for level in book.asks:
         total += level.size * available_fraction
@@ -208,7 +208,7 @@ def apply_liquidity_decay(
     levels: list[BookLevel],
     decay_pct: Decimal,
 ) -> list[BookLevel]:
-    multiplier = max(D(0), D(1) - decay_pct)
+    multiplier = max(ZERO, ONE - decay_pct)
 
     return [
         BookLevel(price=level.price, size=level.size * multiplier)

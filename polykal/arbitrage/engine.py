@@ -159,6 +159,7 @@ class ArbitrageEngine:
         first_book: OrderBook,
         second_market: NormalizedMarket,
         second_book: OrderBook,
+        min_edge: Decimal | None = None,
     ) -> tuple[_Sized | None, int]:
         """Pick the quantity with the highest net profit that clears the edge.
 
@@ -183,7 +184,9 @@ class ArbitrageEngine:
                 candidates.add(point)
         candidates.add(1)
 
-        min_edge = self.settings.arbitrage.min_net_edge_pct
+        if min_edge is None:
+            min_edge = self.settings.arbitrage.min_net_edge_pct
+        max_slip = self.settings.risk.max_slippage_pct
         best_ok: _Sized | None = None
         best_any: _Sized | None = None
 
@@ -195,12 +198,26 @@ class ArbitrageEngine:
                 continue
             if best_any is None or sized.edge > best_any.edge:
                 best_any = sized
-            if sized.edge >= min_edge and (
+            # Prefer the most profitable size whose depth slippage still passes
+            # risk; otherwise thin books get sized deep and then rejected.
+            slip = (
+                (sized.first.slippage + sized.second.slippage) / sized.capital
+                if sized.capital > 0 else D(0)
+            )
+            if sized.edge >= min_edge and slip <= max_slip and (
                 best_ok is None or sized.net_profit > best_ok.net_profit
             ):
                 best_ok = sized
 
         return (best_ok or best_any), maximum
+
+    def min_edge(self, match: MatchDecision) -> Decimal:
+        cfg = self.settings.arbitrage
+        if match.evidence.get("crypto_updown"):
+            # Venues read different price feeds: ~0.7% of windows settle
+            # opposite ways (measured on 900 windows) and both legs lose.
+            return max(cfg.min_net_edge_pct, cfg.updown_min_net_edge_pct)
+        return cfg.min_net_edge_pct
 
     def _leg(
         self,
@@ -256,8 +273,9 @@ class ArbitrageEngine:
         if not first_book.asks or not second_book.asks:
             return None
 
+        min_edge = self.min_edge(match)
         sized, maximum = self.best_size(
-            first_market, first_book, second_market, second_book
+            first_market, first_book, second_market, second_book, min_edge
         )
         if sized is None:
             return None
@@ -281,10 +299,14 @@ class ArbitrageEngine:
             reasons.append("At least one venue fee is unverified; discovery only")
         if qty < risk.min_leg_liquidity_contracts:
             reasons.append("Leg liquidity is below the configured minimum")
-        if sized.edge < self.settings.arbitrage.min_net_edge_pct:
+        if sized.edge < min_edge:
+            reasons.append(f"Net edge {sized.edge:.4f} is below the {min_edge} threshold")
+        if sized.edge > self.settings.arbitrage.max_net_edge_pct:
+            # Seen live: Polymarket 99% draw vs Kalshi 23% on the "same" game.
+            # Gaps this large are a rules/information difference, not free money.
             reasons.append(
-                f"Net edge {sized.edge:.4f} is below the "
-                f"{self.settings.arbitrage.min_net_edge_pct} threshold"
+                f"Net edge {sized.edge:.4f} above {self.settings.arbitrage.max_net_edge_pct}: "
+                "suspicious, venues likely disagree on rules or the event state"
             )
         if match.status.value != "approved":
             reasons.append("Market equivalence is not approved")

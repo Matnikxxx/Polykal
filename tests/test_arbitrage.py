@@ -139,3 +139,50 @@ def test_inverted_opportunity_prices_yes_yes(tmp_path, clock):
     assert a.leg_b.side is Side.YES
     assert a.combined_cost == Decimal("90.00")
     assert a.polarity == "inverted"
+
+
+def test_size_shrinks_to_fit_slippage_limit(tmp_path, clock):
+    # Deeper size earns more in total but walks the book past the 2% limit:
+    # the engine must pick the size risk will accept, not the deepest.
+    engine = _engine(tmp_path, clock, risk={"max_slippage_pct": "0.02"})
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books(size=2000)
+    books[(Venue.POLYMARKET, Side.YES)] = book(
+        Venue.POLYMARKET, "P", Side.YES, [("0.40", 100), ("0.45", 1900)], bids=[("0.30", 50)]
+    )
+    a = next(o for o in engine.evaluate(_match(), k, p, books) if o.direction == "A")
+    assert a.qualified and a.qty == 100
+    assert a.slippage_cost / a.capital_required <= Decimal("0.02")
+
+
+def test_implausibly_large_edge_is_not_traded(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    a = next(o for o in engine.evaluate(_match(), k, p, _books(py="0.05", kn="0.30"))
+             if o.direction == "A")
+    assert not a.qualified
+    assert any("suspicious" in r for r in a.reasons)
+
+
+def test_crypto_updown_pairs_need_the_higher_minimum_edge(tmp_path, clock):
+    engine = _engine(
+        tmp_path, clock,
+        fees={"kalshi": {"taker_rate": "0", "maker_rate": "0"},
+              "polymarket": {"unverified_fee_policy": "upper_bound",
+                             "unverified_upper_bound_rate": "0"}},
+        arbitrage={"slippage_buffer_ticks": 0},
+    )
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    books = _books(py="0.49", kn="0.505")  # direction A: ~0.5% edge, no fees
+
+    plain = {o.direction: o for o in engine.evaluate(_match(), k, p, books)}["A"]
+    assert Decimal("0.001") < plain.net_edge_pct < Decimal("0.01")
+    assert plain.status is OppStatus.EXECUTABLE
+
+    updown = _match().model_copy(update={"evidence": {"crypto_updown": True}})
+    gated = {o.direction: o for o in engine.evaluate(updown, k, p, books)}["A"]
+    assert gated.status is not OppStatus.EXECUTABLE
+    assert any("below the 0.01 threshold" in r for r in gated.reasons)
