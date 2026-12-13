@@ -311,9 +311,9 @@ async def test_polymarket_no_book_is_mirror_of_yes_and_batch_prefetch_shared_unt
     await conn.close()
 
 
-async def test_kalshi_batch_prefetch_one_request_per_50():
+async def test_kalshi_batch_prefetch_one_request_per_100():
     conn = KalshiConnector(KalshiConnCfg())
-    ms = [market(Venue.KALSHI, f"KX-{i}", "Q") for i in range(60)]
+    ms = [market(Venue.KALSHI, f"KX-{i}", "Q") for i in range(160)]
     calls = []
 
     async def fake(path, params=None):

@@ -284,7 +284,7 @@ class PolymarketConnector(MarketDataConnector):
                 result.append(BookLevel.model_construct(price=price, size=size))
         return result
 
-    BATCH_SIZE = 50
+    BATCH_SIZE = 500  # POST /books: 500 tokens per call (1000 -> "Payload exceeds the limit", tested live)
 
     async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
         """Many YES-token books per request via the read-only POST /books
@@ -308,6 +308,14 @@ class PolymarketConnector(MarketDataConnector):
             log.warning("Polymarket batch books: %d of %d requests failed: %s",
                         len(failed), len(chunks), failed[0])
         return len(self._prefetched)
+
+    def book_signature(self, market: NormalizedMarket) -> int | None:
+        """Identity of this scan's batch book (None if not prefetched)."""
+        cached = self._prefetched.get(market.yes_token or "")
+        if not cached or time.monotonic() - cached[0] >= PREFETCH_TTL:
+            return None
+        item = cached[1]
+        return hash(repr((item.get("bids"), item.get("asks"))))
 
     def discard_prefetched(self, market: NormalizedMarket) -> None:
         self._prefetched.pop(market.yes_token or "", None)

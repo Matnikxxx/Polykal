@@ -4,6 +4,8 @@ import asyncio
 import logging
 import signal
 import time
+import zlib
+from decimal import Decimal
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +89,9 @@ class Scanner:
         self._universe: dict[str, Any] | None = None
         self._discovered_at = None
         self._match_state: dict[str, tuple] = {}  # last saved status per match_id
+        self._pair_edge: dict[str, Decimal] = {}  # best net edge last time each pair was priced
+        self._no_edge_books: dict[str, tuple] = {}  # match_id -> book signatures with no edge
+        self._scan_no = 0
         self._refresh_task: asyncio.Task | None = None
 
     # ----- control ------------------------------------------------------
@@ -399,14 +404,17 @@ class Scanner:
             if len(pairs) > limit:
                 scan_errors.append(f"Only {limit} of {len(pairs)} approved matches evaluated")
                 complete = False
-            counts["approved"] = len(pairs[:limit])
+            pairs = pairs[:limit]
+            counts["approved"] = len(pairs)
+            pairs = self._due_pairs(pairs)
+            counts["priced"] = len(pairs)
             self._check_stop()
-            # One request per 50 markets on each venue instead of one per market.
+            # One request per 100 (Kalshi) / 500 (Polymarket) markets.
             batch = [
                 (getattr(self.by_venue.get(venue), "prefetch_order_books", None), ms)
                 for venue, ms in (
-                    (Venue.KALSHI, [k for _, k, _ in pairs[:limit]]),
-                    (Venue.POLYMARKET, [p for _, _, p in pairs[:limit]]),
+                    (Venue.KALSHI, [k for _, k, _ in pairs]),
+                    (Venue.POLYMARKET, [p for _, _, p in pairs]),
                 )
             ]
             fetched = await asyncio.gather(
@@ -421,7 +429,7 @@ class Scanner:
             await asyncio.gather(
                 *(
                     self._evaluate_match(scan_id, d, k, p, counts)
-                    for d, k, p in pairs[:limit]
+                    for d, k, p in pairs
                 )
             )
 
@@ -470,9 +478,47 @@ class Scanner:
         self.last_scan = {"scan_id": scan_id, "status": status, **counts}
         return self.last_scan
 
+    def _due_pairs(self, pairs):
+        """Pairs to price this scan. Pairs within cold_pair_margin of an arb (or
+        never priced, or held) every scan; the rest in rotation, each one every
+        cold_pair_every_scans scans. Keeps scans fast with thousands of pairs."""
+        cfg = self.settings.runtime
+        self._scan_no += 1
+        if cfg.cold_pair_every_scans <= 1:
+            return pairs
+        out = []
+        for d, k, p in pairs:
+            edge = self._pair_edge.get(d.match_id)
+            if (
+                edge is None or edge >= -cfg.cold_pair_margin
+                or self.portfolio.holds(k.venue, k.market_id)
+                or self.portfolio.holds(p.venue, p.market_id)
+                or (zlib.crc32(d.match_id.encode()) + self._scan_no) % cfg.cold_pair_every_scans == 0
+            ):
+                out.append((d, k, p))
+        return out
+
     async def _evaluate_match(self, scan_id, decision, kalshi_market, poly_market, counts) -> None:
+        # Both books byte-identical to the last time this pair showed no edge:
+        # the result cannot change, so skip parsing and pricing it again.
+        sigs = tuple(
+            getattr(self.by_venue.get(m.venue), "book_signature", lambda _m: None)(m)
+            for m in (kalshi_market, poly_market)
+        )
+        known = None not in sigs
+        if known and self._no_edge_books.get(decision.match_id) == sigs:
+            counts["unchanged"] = counts.get("unchanged", 0) + 1
+            return
         books = await self._fetch_pair_books(kalshi_market, poly_market)
         opportunities = self.arbitrage.evaluate(decision, kalshi_market, poly_market, books)
+        # Best edge seen: far-from-arb pairs are re-priced less often (_due_pairs).
+        best = max((o.net_edge_pct for o in opportunities), default=Decimal("-1"))
+        self._pair_edge[decision.match_id] = best
+        held = any(self.portfolio.holds(m.venue, m.market_id) for m in (kalshi_market, poly_market))
+        if known and not held and best < self.arbitrage.min_edge(decision):
+            self._no_edge_books[decision.match_id] = sigs
+        else:
+            self._no_edge_books.pop(decision.match_id, None)
 
         for opportunity in opportunities:
             opportunity.scan_id = scan_id
@@ -503,6 +549,31 @@ class Scanner:
                 opportunity_id=opportunity.opportunity_id,
                 match_id=opportunity.match_id,
             )
+            # The batch snapshot can be seconds old (seen live: 15-minute crypto
+            # moved 15c). Re-read both books live and re-price before trading.
+            for venue, market in ((Venue.KALSHI, kalshi_market), (Venue.POLYMARKET, poly_market)):
+                discard = getattr(self.by_venue.get(venue), "discard_prefetched", None)
+                if discard:
+                    discard(market)
+            books = await self._fetch_pair_books(kalshi_market, poly_market)
+            live = next((
+                o for o in self.arbitrage.evaluate(decision, kalshi_market, poly_market, books)
+                if o.direction == opportunity.direction and o.qualified
+            ), None)
+            if live is None:
+                counts["rejected"] += 1
+                counts["gone_on_recheck"] = counts.get("gone_on_recheck", 0) + 1
+                log_event(
+                    log, logging.INFO,
+                    f"Opportunity gone on live re-check {opportunity.label}",
+                    component="arbitrage", opportunity_id=opportunity.opportunity_id,
+                )
+                continue
+            live.scan_id = scan_id
+            if live.opportunity_id != opportunity.opportunity_id:
+                self.repository.save_opportunity(live, scan_id)
+            opportunity = live
+
             decision_risk = self.risk.evaluate(opportunity)
             if not decision_risk.approved:
                 counts["rejected"] += 1
@@ -513,12 +584,6 @@ class Scanner:
                 (opportunity.leg_a.venue, opportunity.leg_a.market_id): opportunity.leg_a.token,
                 (opportunity.leg_b.venue, opportunity.leg_b.market_id): opportunity.leg_b.token,
             }
-
-            # Execution re-reads both legs live, never the scan's batch snapshot.
-            for venue, market in ((Venue.KALSHI, kalshi_market), (Venue.POLYMARKET, poly_market)):
-                discard = getattr(self.by_venue.get(venue), "discard_prefetched", None)
-                if discard:
-                    discard(market)
 
             async def provider(venue, market_id, side):
                 return await self.fetch_book(venue, market_id, side, tokens.get((venue, market_id)))
@@ -565,6 +630,7 @@ class Scanner:
                     reason = "stop_file"
                     break
 
+                scan_started = time.monotonic()
                 scan = asyncio.create_task(self.scan_once())
                 stopper = asyncio.create_task(self.stop_requested.wait())
                 done, _ = await asyncio.wait({scan, stopper}, return_when=asyncio.FIRST_COMPLETED)
@@ -583,11 +649,13 @@ class Scanner:
                 if once:
                     break
 
+                # Interval runs start to start: a scan that took longer than the
+                # interval is followed immediately by the next one.
+                remaining = self.settings.runtime.scan_interval_seconds - (
+                    time.monotonic() - scan_started
+                )
                 try:
-                    await asyncio.wait_for(
-                        self.stop_requested.wait(),
-                        timeout=self.settings.runtime.scan_interval_seconds,
-                    )
+                    await asyncio.wait_for(self.stop_requested.wait(), timeout=max(0.0, remaining))
                 except asyncio.TimeoutError:
                     pass
         finally:

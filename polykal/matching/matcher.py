@@ -26,8 +26,8 @@ from ..core.models import (
 )
 from ..core.money import D
 from .sports import (
-    GameInfo, _is_tie, kalshi_event, kalshi_game, name_keys, pair_polarity,
-    polymarket_game, same_teams,
+    GameInfo, _is_tie, kalshi_event, kalshi_game, kalshi_prop, kalshi_prop_event,
+    name_keys, pair_polarity, polymarket_game, polymarket_prop, same_teams,
 )
 
 
@@ -815,6 +815,30 @@ class MarketMatcher:
                         decisions.append(self.compare(
                             kalshi, poly_by_id[p_id], games=(kg, pg), ambiguous=ambiguous,
                         ))
+
+        # Player props: the game comes from its cleanly matched winner event;
+        # then the same player, stat and line on Polymarket.
+        game_poly: dict[tuple[str, str], str] = {}
+        for ev, found in matched.items():
+            if parsed_events[ev][1] == "moneyline" and len(found) == 1 and usage[found[0]] == 1:
+                game_poly[game_of[ev]] = found[0]
+        p_props: dict[str, dict[tuple, list]] = {}
+        for m in polymarket_markets:
+            if (g := polymarket_prop(m)) is not None:
+                key = f"{g.sport}|{'|'.join(sorted(g.teams))}|{m.game_start or g.game_date}"
+                p_props.setdefault(key, {}).setdefault((g.kind, g.line), []).append((m, g))
+        for m in kalshi_markets if p_props else ():
+            parsed = kalshi_prop_event(m.event_id)
+            if parsed is None or (parsed[0], parsed[3]) not in game_poly:
+                continue
+            roster = rosters.get((parsed[0], parsed[3]))
+            kg = kalshi_prop(m, *roster) if roster else None
+            if kg is None:
+                continue
+            candidates = p_props.get(game_poly[(parsed[0], parsed[3])], {}).get((kg.kind, kg.line), [])
+            for pm, pg in candidates:
+                handled.add(m.market_id)
+                decisions.append(self.compare(m, pm, games=(kg, pg), ambiguous=len(candidates) > 1))
         return decisions, handled
 
     def _title_search(

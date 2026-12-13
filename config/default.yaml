@@ -13,6 +13,8 @@ runtime:
   log_dir: logs                      # logs/polykal.jsonl (structured) + session.log
   discovery_interval_seconds: 30     # re-read markets + re-match in the background (~15 s); scans re-price cached pairs
   max_matches_per_scan: 8000         # approved pairs priced per scan; excess marks the scan partial
+  cold_pair_margin: "0.03"           # pairs >3% from an arb are re-priced in rotation...
+  cold_pair_every_scans: 4           # ...each one every 4th scan (1 = every pair every scan)
   stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 
 database:

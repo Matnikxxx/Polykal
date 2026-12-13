@@ -227,3 +227,56 @@ def test_same_city_names_in_another_sport_are_not_candidates(tmp_path):
     approved = _pairs(decisions)
     assert len(approved) == 18  # 6 games x (home, away, draw)
     assert not any(p.startswith("cod1") for _, p, _ in approved)
+
+
+def test_player_props_pair_on_player_stat_and_line(tmp_path):
+    from decimal import Decimal
+    code = "26DEC13HOUCHI"
+
+    def k_prop(series, suffix, title, strike):
+        m = _k(f"{series}-{code}", suffix, title.split(":")[0])
+        return m.model_copy(update={"title": title, "floor_strike": Decimal(strike)})
+
+    def p_prop(pid, kind, title, line=None, outcomes=None):
+        m = _poly_line(pid, kind, outcomes or ("Yes", "No"), line or "0")
+        update = {"title": title, "line": Decimal(line) if line else None}
+        if not outcomes:
+            update.update(yes_label=None, no_label=None)  # Yes/No outcomes
+        return m.model_copy(update=update)
+
+    kalshi = _nba_game() + [
+        k_prop("KXNBAPTS", "HOUAJONES1-25", "Alpha Jones: 25+ points", "24.5"),
+        k_prop("KXNBAPTS", "HOUAJONES1-30", "Alpha Jones: 30+ points", "29.5"),
+        k_prop("KXNBAREB", "HOUAJONES1-10", "Alpha Jones: 10+ rebounds", "9.5"),
+        k_prop("KXNBAPTSPROT", "HOUAJONES1-25", "Alpha Jones: 25+ points", "24.5"),
+    ]
+    poly = [
+        _poly_line("ml", "moneyline", ("Rockets", "Bulls"), "0").model_copy(update={"line": None}),
+        p_prop("pts", "points", "Alpha Jones: Points O/U 24.5", "24.5"),
+        p_prop("pts-u", "points", "Alpha Jones: Points O/U 29.5", "29.5", ("Under", "Over")),
+        p_prop("reb-other", "rebounds", "Alpha Jonas: Rebounds O/U 9.5", "9.5"),  # other player
+        p_prop("ast", "assists", "Alpha Jones: Assists O/U 24.5", "24.5"),       # other stat
+    ]
+    decisions = _matcher(tmp_path).match_all(kalshi, poly)
+    props = {(d.kalshi_market_id, d.polymarket_market_id, d.polarity)
+             for d in decisions
+             if d.status is MatchStatus.APPROVED and ("PTS" in d.kalshi_market_id
+                                                       or "REB" in d.kalshi_market_id)}
+    assert props == {
+        ("KXNBAPTS-26DEC13HOUCHI-HOUAJONES1-25", "pts", "same"),       # 25+ = Over 24.5
+        ("KXNBAPTS-26DEC13HOUCHI-HOUAJONES1-30", "pts-u", "inverted"),  # first outcome Under
+    }
+
+
+def test_threshold_props_get_their_line_from_the_market_type():
+    from decimal import Decimal
+    from polykal.matching.sports import player_key, polymarket_prop
+    td = _poly_line("td", "anytime_touchdowns", ("Yes", "No"), "0").model_copy(
+        update={"title": "Ja'Marr Chase Jr.: Anytime Touchdown", "line": None,
+                "yes_label": None, "no_label": None})
+    g = polymarket_prop(td)
+    assert g.line == Decimal("0.5") and g.kind == "prop:TD:jamarr chase"
+    goals = td.model_copy(update={"sports_type": "soccer_player_goals",
+                                  "title": "Davide Frattesi: 2+ goals"})
+    assert polymarket_prop(goals).line == Decimal("1.5")
+    assert player_key("José Álvarez-Ruiz") == "jose alvarez ruiz"

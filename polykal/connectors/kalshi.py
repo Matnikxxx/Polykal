@@ -271,7 +271,7 @@ class KalshiConnector(MarketDataConnector):
                 levels.append(BookLevel.model_construct(price=price, size=size))
         return levels
 
-    BATCH_SIZE = 50  # /markets/orderbooks returns at most ~60 books per call
+    BATCH_SIZE = 100  # /markets/orderbooks: 100 tickers per call (120 -> HTTP 400, tested live)
 
     async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
         """Fetch many books with one request per BATCH_SIZE markets. Pricing in
@@ -296,6 +296,13 @@ class KalshiConnector(MarketDataConnector):
             log.warning("Kalshi batch books: %d of %d requests failed: %s",
                         len(failed), len(chunks), failed[0])
         return len(self._prefetched)
+
+    def book_signature(self, market: NormalizedMarket) -> int | None:
+        """Identity of this scan's batch book (None if not prefetched)."""
+        cached = self._prefetched.get(market.market_id)
+        if not cached or time.monotonic() - cached[0] >= PREFETCH_TTL:
+            return None
+        return hash(repr(cached[1].get("orderbook_fp") or cached[1].get("orderbook")))
 
     def discard_prefetched(self, market: NormalizedMarket) -> None:
         self._prefetched.pop(market.market_id, None)

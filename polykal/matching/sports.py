@@ -411,6 +411,85 @@ def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
     return GameInfo(sport, teams, game_date, yes, False, True, us)
 
 
+# ---- player props -------------------------------------------------------
+# Kalshi: event KX<LEAGUE><STAT>-<date><game>, title "Jordan Love: 400+ passing
+# yards", floor_strike 399.5, YES = 400 or more. Polymarket: "Joe Burrow: Passing
+# Yards O/U 174.5" (Over/Under or Yes/No outcomes, Yes = more than the line) and
+# threshold markets ("Chase Brown: Anytime Touchdown" = 1+). Both resolve No/Under
+# when the player does not play (rules checked live 2026-12-13).
+KALSHI_PROP = re.compile(
+    r"^(KX[A-Z0-9]*?)(PASSYDS|RECYDS|RSHYDS|PASSTD|PTS|REB|AST|3PT|STL|BLK|REC|TD|GOAL)"
+    r"-(\d{2})([A-Z]{3})(\d{2})(\w*)$"
+)
+_POLY_PROP = {
+    "points": "PTS", "rebounds": "REB", "assists": "AST", "threes": "3PT",
+    "steals": "STL", "blocks": "BLK", "passing_yards": "PASSYDS",
+    "receiving_yards": "RECYDS", "rushing_yards": "RSHYDS", "receptions": "REC",
+    "passing_touchdowns": "PASSTD", "anytime_touchdowns": "TD",
+    "two_plus_touchdowns": "TD", "soccer_anytime_goalscorer": "GOAL",
+    "soccer_player_goals": "GOAL",
+}
+_THRESHOLD_LINE = {  # Polymarket threshold props without a line: "N or more" = N - 0.5
+    "anytime_touchdowns": Decimal("0.5"), "two_plus_touchdowns": Decimal("1.5"),
+    "soccer_anytime_goalscorer": Decimal("0.5"),
+}
+_NAME_SUFFIX = {"jr", "sr", "ii", "iii", "iv", "v"}
+
+
+@lru_cache(maxsize=100_000)
+def player_key(name: str) -> str:
+    """'Ja'Marr Chase Jr.' -> 'jamarr chase'. Exact after normalising, no fuzz."""
+    text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().casefold()
+    text = re.sub(r"['’.]", "", text)
+    tokens = [t for t in re.sub(r"[^a-z0-9]+", " ", text).split() if t not in _NAME_SUFFIX]
+    return " ".join(tokens)
+
+
+def kalshi_prop_event(event_id: str | None) -> tuple[str, str, date, str] | None:
+    """(league base, stat, date, game code) for a Kalshi player-prop event."""
+    match = KALSHI_PROP.match((event_id or "").upper())
+    if not match:
+        return None
+    base, stat, yy, mon, dd, code = match.groups()
+    if mon not in _MONTHS or _PERIOD.search(base):
+        return None
+    return base, stat, date(2000 + int(yy), _MONTHS[mon], int(dd)), f"{yy}{mon}{dd}{code}"
+
+
+def kalshi_prop(market: NormalizedMarket, participants: tuple[str, ...], has_draw: bool) -> GameInfo | None:
+    parsed = kalshi_prop_event(market.event_id)
+    if not parsed or len(participants) != 2 or market.floor_strike is None:
+        return None
+    base, stat, game_date, _ = parsed
+    player, sep, rest = (market.title or "").partition(":")
+    if not sep or not re.match(r"\s*\d+\+", rest) or not player_key(player):
+        return None  # only "Name: N+ stat" ladders pair with Over/Under
+    kind = f"prop:{stat}:{player_key(player)}"
+    return GameInfo(base, (participants[0], participants[1]), game_date, OVER, False,
+                    has_draw, _US_TABLE_SERIES.get(base), kind, market.floor_strike)
+
+
+def polymarket_prop(market: NormalizedMarket) -> GameInfo | None:
+    stat = _POLY_PROP.get(market.sports_type or "")
+    if stat is None or len(market.participants) != 2 or not market.game_start:
+        return None
+    player, sep, rest = (market.title or "").partition(":")
+    if not sep or not player_key(player):
+        return None
+    line = market.line if market.line is not None else _THRESHOLD_LINE.get(market.sports_type)
+    if line is None:
+        plus = re.match(r"\s*(\d+)\+", rest)  # "Davide Frattesi: 2+ goals"
+        line = Decimal(plus.group(1)) - Decimal("0.5") if plus else None
+    first = (market.yes_label or "yes").strip().casefold()
+    yes = OVER if first in ("yes", "over") else UNDER if first == "under" else None
+    if line is None or yes is None:
+        return None
+    sport = (market.slug or "").split("-", 1)[0]
+    return GameInfo(sport, (market.participants[0], market.participants[1]),
+                    market.game_start.astimezone(EASTERN).date(), yes, True, False,
+                    _POLY_US.get(sport), f"prop:{stat}:{player_key(player)}", line)
+
+
 def same_teams(k: GameInfo, p: GameInfo) -> bool:
     us = k.us_league or p.us_league
     (a, b), (x, y) = k.teams, p.teams
@@ -431,7 +510,7 @@ def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
     if k.kind != "moneyline":
         if k.line != p.line:
             return None, f"Different lines: {k.line} vs {p.line}"
-        if k.kind == "total":
+        if k.kind == "total" or k.kind.startswith("prop:"):
             pol = "same" if k.yes == p.yes else "inverted"
             return pol, f"Kalshi YES = {k.yes} {k.line}; Polymarket first outcome = {p.yes} {p.line}"
         if names_match(k.yes, p.yes, us):

@@ -23,6 +23,10 @@ class RuntimeCfg(_M):
     log_dir: str = "logs"
     # Upper bound on approved matches whose books are fetched per scan.
     max_matches_per_scan: int = 8000
+    # Pairs further than cold_pair_margin from an arb are re-priced every
+    # cold_pair_every_scans scans instead of every scan (1 = price all, always).
+    cold_pair_margin: Decimal = Decimal("0.03")
+    cold_pair_every_scans: int = 4
     # Full market paging + matching runs this often; faster scans only
     # re-price the cached approved pairs.
     discovery_interval_seconds: int = 30

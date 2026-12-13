@@ -79,10 +79,10 @@ Measured live (December 2026, about 109k Kalshi and 80k Polymarket markets):
 | Read Kalshi | 30–55 s | about 2 s |
 | Read Polymarket | about 13 s | about 13 s |
 | Match | about 30–40 s | about 3 s |
-| Price every approved pair (about 3,800 pairs) | 12–20 s | 12–20 s |
+| Price approved pairs (about 6,800 pairs with player props) | 100–180 s | 4–7 s |
 
-The first scan comes about 1 minute after start. Scans are slower while a background
-refresh is running.
+The first scan comes about 1.5–3 minutes after start. In a live 6-minute run the gap
+between scans was 6–15 s (median 9 s); it is longest while a background refresh runs.
 
 - **Discovery** reads every open market in parallel time slices (by close time): Kalshi
   `/markets` with parlays excluded, Polymarket `/events/keyset` with 500 events per page.
@@ -96,9 +96,20 @@ refresh is running.
   games are looked up through a team-name index.
 - **Background refresh.** After the first scan, discovery and matching re-run in the
   background every `discovery_interval_seconds`. Price scans never wait for them.
-- **Price scans** run every `scan_interval_seconds` (default 5). They re-price every
-  cached approved pair. Order books are fetched in batches: one Kalshi request per 50
-  markets (`/markets/orderbooks`) and one Polymarket request per 50 (read-only
+- **Price scans** start every `scan_interval_seconds` (default 5), counted start to
+  start. A scan that takes longer than the interval is followed at once by the next.
+- **Hot and cold pairs.** Pairs with no known price yet, pairs within
+  `runtime.cold_pair_margin` (default 3%) of an arbitrage, and pairs with an open
+  position are priced every scan. Pairs further away are priced every
+  `runtime.cold_pair_every_scans` scans (default 4), in rotation.
+- **Unchanged books.** A pair with no edge whose two order books have not changed since
+  its last pricing is skipped.
+- **Live re-check before every trade.** Scan prices come from one batch snapshot and can
+  be seconds old. Before a paper trade both books are read again live and the
+  opportunity is re-priced. It trades only if the same direction still passes every
+  rule; otherwise it is counted as rejected (`gone_on_recheck`).
+- Order books are fetched in batches: Order books are fetched in batches: one Kalshi request per 100
+  markets (`/markets/orderbooks`) and one Polymarket request per 500 (read-only
   `POST /books`). The Polymarket NO book is the mirror of the YES book, so one book per
   market is enough.
 - Pre-game and live (in-play) markets are both scanned. Set
@@ -139,7 +150,17 @@ cricket and esports.
   `sports.review_sports` (e.g. `[KXNFL, nfl]`) to send them to review instead. Two
   candidate games between the same participants around the same date (doubleheaders)
   always go to review.
-- **Not matched yet:** player props, corners, halves and other game markets. They are
+- **Player props** (NBA, WNBA, NFL, college, soccer and other leagues both venues list):
+  points, rebounds, assists, threes, steals, blocks, passing / receiving / rushing
+  yards, receptions, passing touchdowns, anytime and 2+ touchdowns, and goals. Kalshi
+  "Name: N+ points" is the same as Polymarket "Name: Points O/U N−0.5" Over. A prop pairs
+  only with the same player (accents, punctuation and Jr/Sr/II/III ignored), the same
+  stat, the same line and the same game. Polymarket yes/no touchdown and goal-scorer
+  markets take their line from the market type (anytime = 0.5, 2+ = 1.5). On both venues
+  a player who does not play resolves No / Under. Check the exact scope before relying
+  on touchdown props: Polymarket's rules leave out defensive and special-teams
+  touchdowns.
+- **Not matched yet:** corners, halves and other game markets. They are
   downloaded but the two venues word them too differently to pair safely. Translated
   team names (e.g. "Munich" vs "München") are not matched.
 - Turn sports off with `universe.include_sports: false`.
