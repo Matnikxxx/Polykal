@@ -247,6 +247,7 @@ class KalshiConnector(MarketDataConnector):
 
     @staticmethod
     def _parse_levels(raw_levels: Any) -> list[BookLevel]:
+        # Prices/sizes are Decimals checked below: skip pydantic re-validation (hot path).
         levels: list[BookLevel] = []
         if not isinstance(raw_levels, list):
             return levels
@@ -267,7 +268,7 @@ class KalshiConnector(MarketDataConnector):
             else:
                 continue
             if D(0) <= price <= D(1) and size > 0:
-                levels.append(BookLevel(price=price, size=size))
+                levels.append(BookLevel.model_construct(price=price, size=size))
         return levels
 
     BATCH_SIZE = 50  # /markets/orderbooks returns at most ~60 books per call
@@ -323,7 +324,7 @@ class KalshiConnector(MarketDataConnector):
 
         def asks_from(bids: list[BookLevel]) -> list[BookLevel]:
             return sorted(
-                [BookLevel(price=D(1) - level.price, size=level.size) for level in bids],
+                [BookLevel.model_construct(price=D(1) - level.price, size=level.size) for level in bids],
                 key=lambda level: level.price,
             )
 

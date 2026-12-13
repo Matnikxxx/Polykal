@@ -79,10 +79,10 @@ Measured live (December 2026, about 109k Kalshi and 80k Polymarket markets):
 | Read Kalshi | 30–55 s | about 2 s |
 | Read Polymarket | about 13 s | about 13 s |
 | Match | about 30–40 s | about 3 s |
-| Price every approved pair (about 1,550 pairs) | 6–10 s | 6–10 s |
+| Price every approved pair (about 3,800 pairs) | 12–20 s | 12–20 s |
 
-The first scan comes about 1 minute after start. In a 6-minute live paper session a scan
-started every 11–15 s.
+The first scan comes about 1 minute after start. Scans are slower while a background
+refresh is running.
 
 - **Discovery** reads every open market in parallel time slices (by close time): Kalshi
   `/markets` with parlays excluded, Polymarket `/events/keyset` with 500 events per page.
@@ -121,6 +121,13 @@ cricket and esports.
 - **Polymarket.** Game events carry `sportsMarketType` (moneyline, spreads, totals, …),
   the team names, the line and the kickoff time. Two-way sports have one market with the two names as outcomes. Three-way
   sports (soccer) have a Yes/No market per team plus a draw market.
+- **One game, many events.** Polymarket splits a soccer game into several events
+  (winner, spreads, corners, halftime...). Markets are grouped by league, teams and
+  kick-off time, so they still count as one game.
+- **Sport check.** Each Kalshi league's Polymarket sport is learned from clean matches;
+  a candidate from another sport with the same city names (NHL Vegas–Toronto vs Call of
+  Duty FaZe–Toronto) is dropped. Kalshi first-half, quarter and period markets are never
+  paired with full-game markets.
 - **A pair needs all of:** the same two participants (names compared loosely, e.g.
   "Man City" = "Manchester City FC"; US leagues also map city to nickname), game dates
   within 1 day, the same market kind and the same YES outcome. Team-win pairs with

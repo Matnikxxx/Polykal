@@ -255,6 +255,7 @@ _MONTHS = {m: i for i, m in enumerate(
     ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1
 )}
 # Kalshi series that end in GAME/MATCH but are not "who wins this game".
+_PERIOD = re.compile(r"(1H|2H|[1-4]Q|[1-3]P|F5|1ST|HALF)$")
 _NOT_MONEYLINE = ("EXACT", "SERIESGAME", "GAMES", "MATCHUP", "GAME7", "ALLSTAR", "CELEBRITY")
 _STOP = {
     "fc", "afc", "cf", "sc", "ac", "cd", "club", "the", "de", "fk", "sk", "bk", "if",
@@ -343,6 +344,8 @@ def kalshi_event(event_id: str | None) -> tuple[str, str, date, str] | None:
     base, kind, yy, mon, dd, code = match.groups()
     if mon not in _MONTHS or any(tag in base + kind for tag in _NOT_MONEYLINE):
         return None
+    if _PERIOD.search(base):
+        return None  # first half / quarter / period markets are not full-game results
     return base, _KINDS[kind], date(2000 + int(yy), _MONTHS[mon], int(dd)), f"{yy}{mon}{dd}{code}"
 
 

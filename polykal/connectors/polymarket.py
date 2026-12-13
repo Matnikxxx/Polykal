@@ -268,6 +268,7 @@ class PolymarketConnector(MarketDataConnector):
 
     @staticmethod
     def _parse_levels(raw_levels: Any) -> list[BookLevel]:
+        # Prices/sizes are Decimals checked below: skip pydantic re-validation (hot path).
         result: list[BookLevel] = []
         if not isinstance(raw_levels, list):
             return result
@@ -280,7 +281,7 @@ class PolymarketConnector(MarketDataConnector):
             except Exception:
                 continue
             if D(0) <= price <= D(1) and size > 0:
-                result.append(BookLevel(price=price, size=size))
+                result.append(BookLevel.model_construct(price=price, size=size))
         return result
 
     BATCH_SIZE = 50
@@ -316,7 +317,7 @@ class PolymarketConnector(MarketDataConnector):
         (NO asks = 1 - YES bids, NO bids = 1 - YES asks), verified on live data."""
         yes = await self.get_order_book(market, Side.YES)
         mirror = lambda levels: [  # noqa: E731
-            BookLevel(price=D(1) - level.price, size=level.size) for level in levels
+            BookLevel.model_construct(price=D(1) - level.price, size=level.size) for level in levels
         ]
         no = OrderBook(
             venue=self.venue, market_id=market.market_id, side=Side.NO,

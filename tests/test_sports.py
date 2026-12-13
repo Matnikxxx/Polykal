@@ -1,6 +1,6 @@
 """Sports matching. Fixtures mirror live Kalshi / Polymarket payloads
 (field shapes observed on 2026-12-12)."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from polykal.config.settings import SportsCfg
 from polykal.core.models import MatchStatus, Venue
@@ -124,10 +124,22 @@ def test_review_sports_and_ambiguous_games_go_to_review(tmp_path):
     )
     assert decisions and all(d.status is MatchStatus.REVIEW for d in decisions)
 
-    two_events = _epl_poly("pe1") + _epl_poly("pe9")
-    decisions = _matcher(tmp_path).match_all(_epl_kalshi(), two_events)
+    # Two games between the same teams on the same day (doubleheader): review.
+    two_games = _epl_poly("pe1") + _epl_poly("pe9", start=KICKOFF + timedelta(hours=4))
+    decisions = _matcher(tmp_path).match_all(_epl_kalshi(), two_games)
     assert not _pairs(decisions)
     assert _pairs(decisions, MatchStatus.REVIEW)
+
+    # One game split over several Polymarket events (winner, spreads, corners...,
+    # seen live for every soccer game) is still one game.
+    from decimal import Decimal
+    spread = _p("pe2-sp", "pe2", (VILLA, LEEDS), KICKOFF, outcomes=(VILLA, LEEDS),
+                group=f"Spread: {VILLA} (-1.5)", slug="epl-avl-lee-2026-12-26-spread-home-1pt5")
+    split = _epl_poly("pe1") + [
+        spread.model_copy(update={"sports_type": "spreads", "line": Decimal("-1.5")})
+    ]
+    decisions = _matcher(tmp_path).match_all(_epl_kalshi(), split)
+    assert len(_pairs(decisions)) == 3
 
 
 def test_game_markets_skip_title_matching(tmp_path):
@@ -175,3 +187,43 @@ def test_spreads_and_totals_pair_on_same_line_and_side(tmp_path):
     assert inverted and inverted[0].polarity == "inverted"
     # The 7.5 Kalshi rung has no Polymarket line on that side.
     assert not any(k.endswith("HOU7") for k, _, _ in approved)
+
+
+def test_period_markets_are_not_full_game_results():
+    from polykal.matching.sports import kalshi_event
+    assert kalshi_event("KXEPLGAME-26DEC26AVLLEE")
+    for ev in ("KXEPL1HGAME-26DEC26AVLLEE", "KXNFL2HSPREAD-26DEC20DALLAR",
+               "KXNFL4QTOTAL-26DEC20DALLAR", "KXNHL1PGAME-26DEC14VANSEA"):
+        assert kalshi_event(ev) is None, ev
+
+
+def _soccer_game(code, home, away, prefix, event):
+    """Kalshi 3-way game + Polymarket game under a league slug prefix."""
+    ev = f"KXEPLGAME-26DEC26{code}"
+    kalshi = [_k(ev, "H", home), _k(ev, "A", away), _k(ev, "TIE", "Tie")]
+    slug = f"{prefix}-{code.lower()}-2026-12-26"
+    teams = (home, away)
+    poly = [
+        _p(f"{event}-h", event, teams, KICKOFF, group=home, slug=f"{slug}-h"),
+        _p(f"{event}-a", event, teams, KICKOFF, group=away, slug=f"{slug}-a"),
+        _p(f"{event}-d", event, teams, KICKOFF, group=f"Draw ({home} vs. {away})",
+           slug=f"{slug}-draw"),
+    ]
+    return kalshi, poly
+
+
+def test_same_city_names_in_another_sport_are_not_candidates(tmp_path):
+    kalshi, poly = [], []
+    clubs = [("ARSCHE", "Arsenal", "Chelsea"), ("LIVEVE", "Liverpool", "Everton"),
+             ("BRIFUL", "Brighton", "Fulham"), ("WOLBUR", "Wolves", "Burnley"),
+             ("NEWSUN", "Newcastle", "Sunderland"), ("TORVEG", "Toronto", "Vegas")]
+    for i, (code, home, away) in enumerate(clubs):
+        k, p = _soccer_game(code, home, away, "epl", f"e{i}")
+        kalshi += k
+        poly += p
+    # An esports match between teams named after the same cities, same day.
+    _, esports = _soccer_game("TORVEG", "Toronto", "Vegas", "codmw", "cod1")
+    decisions = _matcher(tmp_path).match_all(kalshi, poly + esports)
+    approved = _pairs(decisions)
+    assert len(approved) == 18  # 6 games x (home, away, draw)
+    assert not any(p.startswith("cod1") for _, p, _ in approved)

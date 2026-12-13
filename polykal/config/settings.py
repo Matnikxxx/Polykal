@@ -22,7 +22,7 @@ class RuntimeCfg(_M):
     log_level: str = "INFO"
     log_dir: str = "logs"
     # Upper bound on approved matches whose books are fetched per scan.
-    max_matches_per_scan: int = 3000
+    max_matches_per_scan: int = 8000
     # Full market paging + matching runs this often; faster scans only
     # re-price the cached approved pairs.
     discovery_interval_seconds: int = 30
@@ -153,7 +153,7 @@ class KalshiConnCfg(_M):
     max_pages: int = 300
     requests_per_second: float = 15
     timeout_seconds: float = 12
-    max_retries: int = 4
+    max_retries: int = 8  # Kalshi throttles /markets hard (429)
     full_refresh_seconds: float = 600  # in between, only newly created markets are read
 
 

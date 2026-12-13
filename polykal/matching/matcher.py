@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+
 import hashlib
 import math
 import re
@@ -736,7 +738,9 @@ class MarketMatcher:
             g = polymarket_game(m)
             if g is None:
                 continue
-            key = m.event_id or f"{g.teams}{g.game_date}"
+            # One game: Polymarket splits soccer games into several events
+            # (winner, spreads, corners...), so key by game, not event.
+            key = f"{g.sport}|{'|'.join(sorted(g.teams))}|{m.game_start or g.game_date}"
             if key not in p_events:
                 for name in g.teams:
                     for nk in name_keys(name, g.us_league):
@@ -777,7 +781,22 @@ class MarketMatcher:
                 found_by_game[game_key] = found
             matched[ev] = found_by_game[game_key]
             game_of[ev] = (base, code)
-        # A Polymarket game claimed by two different Kalshi games is ambiguous
+        # Same city names cross sports (NHL Vegas-Toronto vs Call of Duty
+        # FaZe-Toronto). Learn each Kalshi league's Polymarket sport from
+        # single-candidate games and drop candidates from any other sport.
+        sport_of = lambda key: p_events[key][0][1].sport  # noqa: E731
+        seen: dict[str, Counter] = {}
+        for ev, found in matched.items():
+            if len(found) == 1:
+                seen.setdefault(game_of[ev][0], Counter())[sport_of(found[0])] += 1
+        for ev, found in matched.items():
+            counts = seen.get(game_of[ev][0])
+            if not counts:
+                continue
+            top = counts.most_common(1)[0][1]
+            # A sport seen once while another is seen 5+ times is a name collision.
+            matched[ev] = [k for k in found if counts[sport_of(k)] * 5 > top or counts[sport_of(k)] >= 3]
+                # A Polymarket game claimed by two different Kalshi games is ambiguous
         # (doubleheader); one game's moneyline/spread/total events are not.
         claims: dict[str, set[tuple[str, str]]] = {}
         for ev, found in matched.items():
