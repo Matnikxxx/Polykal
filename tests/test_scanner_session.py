@@ -325,3 +325,21 @@ async def test_edge_gone_on_live_recheck_is_not_traded(tmp_path, clock):
     result = await scanner.scan_once()
     assert result["executed"] == 0
     assert _q(scanner, "SELECT * FROM trades") == []
+
+
+async def test_updown_pairs_are_priced_by_their_own_fast_pass(tmp_path, clock):
+    scanner = _scanner(tmp_path, clock, _connectors())
+    await scanner._refresh_universe({}, [])
+    u = scanner._universe
+    u["pairs"] = [
+        (d.model_copy(update={"evidence": {**d.evidence, "crypto_updown": True}}), k, p)
+        for d, k, p in u["pairs"]
+    ]
+    scanner._fast_updown = True  # as while run() has the up/down loop going
+
+    full = await scanner.scan_once()
+    assert full["approved"] == 0 and full["executed"] == 0  # left to the fast pass
+
+    fast = await scanner.updown_pass()
+    assert fast["pairs"] == 1 and fast["executed"] == 1
+    assert len(_q(scanner, "SELECT * FROM trades")) == 1

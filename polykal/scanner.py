@@ -93,6 +93,8 @@ class Scanner:
         self._no_edge_books: dict[str, tuple] = {}  # match_id -> book signatures with no edge
         self._scan_no = 0
         self._refresh_task: asyncio.Task | None = None
+        self._scan_id: int | None = None  # current scan; the fast up/down loop files under it
+        self._fast_updown = False  # True while _updown_loop prices the up/down pairs
 
     # ----- control ------------------------------------------------------
 
@@ -362,6 +364,7 @@ class Scanner:
 
     async def scan_once(self) -> dict[str, Any]:
         scan_id = self.repository.start_scan(self.session_id)
+        self._scan_id = scan_id
         started = time.monotonic()
         self.portfolio.reset_mark_cache()  # pick up positions changed outside this process
         counts = {
@@ -395,11 +398,9 @@ class Scanner:
             complete = u["complete"]
             scan_errors.extend(u["errors"])
 
-            now = self.clock.now()
-            pairs = [
-                (d, k, p) for d, k, p in u["pairs"]
-                if not any(t and t <= now for t in (k.effective_close, p.effective_close))
-            ]
+            pairs = self._open_pairs(u["pairs"])
+            if self._fast_updown:  # priced every second by _updown_loop instead
+                pairs = [x for x in pairs if not x[0].evidence.get("crypto_updown")]
             limit = self.settings.runtime.max_matches_per_scan
             if len(pairs) > limit:
                 scan_errors.append(f"Only {limit} of {len(pairs)} approved matches evaluated")
@@ -409,29 +410,19 @@ class Scanner:
             pairs = self._due_pairs(pairs)
             counts["priced"] = len(pairs)
             self._check_stop()
-            # One request per 100 (Kalshi) / 500 (Polymarket) markets.
-            batch = [
-                (getattr(self.by_venue.get(venue), "prefetch_order_books", None), ms)
-                for venue, ms in (
-                    (Venue.KALSHI, [k for _, k, _ in pairs]),
-                    (Venue.POLYMARKET, [p for _, _, p in pairs]),
+            await self._prefetch(pairs)
+            # Pairs are priced concurrently, in chunks: thousands of ready tasks
+            # would hold the event loop for seconds and starve the up/down loop
+            # (seen live: 4 s from price check to trade). The book semaphore and
+            # the per-venue rate limiter cap the request rate.
+            chunk = 100
+            for i in range(0, len(pairs), chunk):
+                await asyncio.gather(
+                    *(
+                        self._evaluate_match(scan_id, d, k, p, counts)
+                        for d, k, p in pairs[i:i + chunk]
+                    )
                 )
-            ]
-            fetched = await asyncio.gather(
-                *(fn(ms) for fn, ms in batch if fn is not None and ms),
-                return_exceptions=True,
-            )
-            for result in fetched:
-                if isinstance(result, Exception):
-                    log.warning("Batch book prefetch failed: %s", result)
-            # Pairs are priced concurrently; the book semaphore and the
-            # per-venue rate limiter cap the request rate.
-            await asyncio.gather(
-                *(
-                    self._evaluate_match(scan_id, d, k, p, counts)
-                    for d, k, p in pairs
-                )
-            )
 
             status = "complete" if complete and not scan_errors else "partial"
             self.repository.set_kv("last_successful_scan", self.clock.now().isoformat())
@@ -477,6 +468,73 @@ class Scanner:
         )
         self.last_scan = {"scan_id": scan_id, "status": status, **counts}
         return self.last_scan
+
+    def _open_pairs(self, pairs):
+        now = self.clock.now()
+        return [
+            (d, k, p) for d, k, p in pairs
+            if not any(t and t <= now for t in (k.effective_close, p.effective_close))
+        ]
+
+    async def _prefetch(self, pairs, replace: bool = True) -> None:
+        # One request per 100 (Kalshi) / 500 (Polymarket) markets.
+        batch = [
+            (getattr(self.by_venue.get(venue), "prefetch_order_books", None), ms)
+            for venue, ms in (
+                (Venue.KALSHI, [k for _, k, _ in pairs]),
+                (Venue.POLYMARKET, [p for _, _, p in pairs]),
+            )
+        ]
+        fetched = await asyncio.gather(
+            *(fn(ms, replace=replace) for fn, ms in batch if fn is not None and ms),
+            return_exceptions=True,
+        )
+        for result in fetched:
+            if isinstance(result, Exception):
+                log.warning("Batch book prefetch failed: %s", result)
+
+    async def updown_pass(self) -> dict[str, int]:
+        """Price only the crypto up/down pairs (a few dozen): 15-minute windows
+        move in seconds, so they get their own loop instead of waiting for the
+        full scan of thousands of pairs."""
+        counts: dict[str, int] = {"opportunities": 0, "executable": 0, "executed": 0, "rejected": 0}
+        if self._universe is None or self._scan_id is None:
+            return counts
+        pairs = [
+            x for x in self._open_pairs(self._universe["pairs"])
+            if x[0].evidence.get("crypto_updown")
+        ]
+        if pairs:
+            await self._prefetch(pairs, replace=False)
+            await asyncio.gather(
+                *(self._evaluate_match(self._scan_id, d, k, p, counts) for d, k, p in pairs)
+            )
+        counts["pairs"] = len(pairs)
+        if counts["executed"]:
+            log.info("Up/down pass: %d pairs, %d executed", len(pairs), counts["executed"])
+        return counts
+
+    async def _updown_loop(self, interval: float, done: asyncio.Event) -> None:
+        window, passes, pairs = time.monotonic(), 0, 0
+        while not (self.stop_requested.is_set() or done.is_set()):
+            started = time.monotonic()
+            if started - window >= 60:
+                log.info("Up/down loop: %d passes in %.0f s over %d pairs",
+                         passes, started - window, pairs)
+                window, passes = started, 0
+            try:
+                pairs = (await self.updown_pass()).get("pairs", 0)
+                passes += 1
+            except (StopRequested, asyncio.CancelledError):
+                return
+            except Exception as exc:
+                log.exception("Up/down pass failed")
+                self.repository.system_event("ERROR", "updown", str(exc))
+            remaining = interval - (time.monotonic() - started)
+            try:
+                await asyncio.wait_for(done.wait(), timeout=max(0.05, remaining))
+            except asyncio.TimeoutError:
+                pass
 
     def _due_pairs(self, pairs):
         """Pairs to price this scan. Pairs within cold_pair_margin of an arb (or
@@ -622,6 +680,11 @@ class Scanner:
         self.repository.system_event("INFO", "scanner", "Scanner started", {"paper_only": True})
         self.repository.set_kv("bot_status", "running")
         reason = "completed"
+        updown_interval = self.settings.runtime.updown_scan_interval_seconds
+        updown_task, updown_done = None, asyncio.Event()
+        if not once and updown_interval > 0:
+            self._fast_updown = True
+            updown_task = asyncio.create_task(self._updown_loop(updown_interval, updown_done))
 
         try:
             while not self.stop_requested.is_set():
@@ -659,6 +722,18 @@ class Scanner:
                 except asyncio.TimeoutError:
                     pass
         finally:
+            self._fast_updown = False
+            if updown_task is not None:
+                # Let a pass in progress finish its trades before closing connectors.
+                updown_done.set()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(updown_task), self.settings.runtime.stop_grace_seconds
+                    )
+                except asyncio.TimeoutError:
+                    updown_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await updown_task
             if self._refresh_task and not self._refresh_task.done():
                 self._refresh_task.cancel()
                 with suppress(asyncio.CancelledError):

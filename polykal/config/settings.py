@@ -27,6 +27,8 @@ class RuntimeCfg(_M):
     # cold_pair_every_scans scans instead of every scan (1 = price all, always).
     cold_pair_margin: Decimal = Decimal("0.03")
     cold_pair_every_scans: int = 4
+    # Crypto up/down pairs are re-priced on their own fast loop (0 = off).
+    updown_scan_interval_seconds: float = 1.0
     # Full market paging + matching runs this often; faster scans only
     # re-price the cached approved pairs.
     discovery_interval_seconds: int = 30
@@ -67,6 +69,8 @@ class ArbitrageCfg(_M):
     min_net_edge_pct: Decimal = Decimal("0.001")
     # Crypto up/down pairs settle on different price feeds (~0.7% both-lose).
     updown_min_net_edge_pct: Decimal = Decimal("0.01")
+    # No new up/down trade this close to the window's end: prices jump.
+    updown_min_seconds_to_close: int = 300
     # Larger edges are almost always a mismatch (postponed game, different rules).
     max_net_edge_pct: Decimal = Decimal("0.15")
     max_contracts_per_opportunity: int = 2000

@@ -170,9 +170,17 @@ class KalshiConnector(MarketDataConnector):
             stats["mode"] = "incremental"
             # Created-time and close-time filters cannot be combined: filter here.
             since = self._read_from - timedelta(minutes=2)
-            fresh, complete = await self._list_slice(
-                {"min_created_ts": int(since.timestamp())}, stats
+            # Short windows (15-minute / hourly up/down) are created a day ahead
+            # and only open when the window starts, so a created-since read misses
+            # them until the next full read. Re-read everything closing within
+            # the hour too (~4 pages).
+            (created, ok_created), (soon, ok_soon) = await asyncio.gather(
+                self._list_slice({"min_created_ts": int(since.timestamp())}, stats),
+                self._list_slice({"min_close_ts": int(now.timestamp()),
+                                  "max_close_ts": int((now + timedelta(hours=1)).timestamp())},
+                                 stats),
             )
+            fresh, complete = created + soon, ok_created and ok_soon
             horizon = now + timedelta(hours=self.window_hours)
             for market in fresh:
                 close = market.close_time  # same field the full read filters on
@@ -273,11 +281,12 @@ class KalshiConnector(MarketDataConnector):
 
     BATCH_SIZE = 100  # /markets/orderbooks: 100 tickers per call (120 -> HTTP 400, tested live)
 
-    async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
+    async def prefetch_order_books(self, markets: list[NormalizedMarket], replace: bool = True) -> int:
         """Fetch many books with one request per BATCH_SIZE markets. Pricing in
         the same scan reads them (a market in several pairs is fetched once);
         execution calls discard_prefetched() first so its legs are fresh."""
-        self._prefetched.clear()
+        if replace:  # the fast up/down loop adds to the scan's snapshot
+            self._prefetched.clear()
         tickers = list(dict.fromkeys(m.market_id for m in markets))
         chunks = [tickers[i:i + self.BATCH_SIZE] for i in range(0, len(tickers), self.BATCH_SIZE)]
 

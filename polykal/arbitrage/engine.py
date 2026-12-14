@@ -310,6 +310,18 @@ class ArbitrageEngine:
             )
         if match.status.value != "approved":
             reasons.append("Market equivalence is not approved")
+        if match.evidence.get("crypto_updown"):
+            closes = [
+                m.effective_close for m in (first_market, second_market) if m.effective_close
+            ]
+            left = min(closes) - now if closes else None
+            cutoff = self.settings.arbitrage.updown_min_seconds_to_close
+            if left is not None and left.total_seconds() < cutoff:
+                # Seen live: Kalshi NO 27c -> 38c in one second, 4 minutes before close.
+                reasons.append(
+                    f"Up/down window closes in {int(left.total_seconds())}s "
+                    f"(< {cutoff}s): prices jump too fast to hedge"
+                )
 
         qualified = costs_reliable and not reasons
         reasons += [

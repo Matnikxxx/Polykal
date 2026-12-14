@@ -7,7 +7,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Awaitable, Callable
 
 from ..arbitrage.fees import FeeCalculator
@@ -287,6 +287,7 @@ class PaperExecutor:
         qty: int,
         purpose: str,
         latency_ms: int,
+        max_price: Decimal | None = None,
     ) -> OrderResult:
         if book is not None and book.asks:
             quote = quote_buy(book, qty)
@@ -295,6 +296,8 @@ class PaperExecutor:
                 quote.worst_price
                 + D(self.settings.execution.limit_slippage_ticks) * TICK,
             )
+            if max_price is not None:
+                limit = min(limit, max_price)
             expected = quote.vwap
         else:
             limit = D(0)
@@ -385,8 +388,20 @@ class PaperExecutor:
             second_book = await self._book_for(
                 state.b, books, provider, cfg.refetch_second_leg_book
             )
+            # IOC cap: pay at most what keeps the loss per pair within the
+            # recovery tolerance, or within what selling the first leg back at its
+            # bid would lose, whichever is larger. Seen live: Kalshi NO 0.49 ->
+            # 0.57 in 5 s and an uncapped second leg turned a 1% edge into a 5%
+            # loss. Above the cap the order does not fill and recovery unwinds.
+            tolerance = self.settings.recovery.max_completion_loss_per_contract
+            if first_book is not None and first_book.bids:
+                exit_price = first_book.bids[0].price - D(cfg.unwind_extra_slippage_ticks) * TICK
+                tolerance = max(tolerance, state.a.avg_cost - exit_price)
+            cap = (
+                self.settings.arbitrage.settlement_payout + tolerance - state.a.avg_cost
+            ).quantize(TICK, rounding=ROUND_FLOOR)
             second = self.buy_leg(
-                state.b, second_book, second_qty, "entry", second_latency
+                state.b, second_book, second_qty, "entry", second_latency, max_price=cap
             )
         else:
             second = self.simulate_order(

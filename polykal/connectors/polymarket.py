@@ -286,10 +286,11 @@ class PolymarketConnector(MarketDataConnector):
 
     BATCH_SIZE = 500  # POST /books: 500 tokens per call (1000 -> "Payload exceeds the limit", tested live)
 
-    async def prefetch_order_books(self, markets: list[NormalizedMarket]) -> int:
+    async def prefetch_order_books(self, markets: list[NormalizedMarket], replace: bool = True) -> int:
         """Many YES-token books per request via the read-only POST /books
         lookup. The next get_order_book(YES) for a market consumes its entry."""
-        self._prefetched.clear()
+        if replace:  # the fast up/down loop adds to the scan's snapshot
+            self._prefetched.clear()
         tokens = list(dict.fromkeys(m.yes_token for m in markets if m.yes_token))
         chunks = [tokens[i:i + self.BATCH_SIZE] for i in range(0, len(tokens), self.BATCH_SIZE)]
 

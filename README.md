@@ -102,6 +102,14 @@ between scans was 6–15 s (median 9 s); it is longest while a background refres
   `runtime.cold_pair_margin` (default 3%) of an arbitrage, and pairs with an open
   position are priced every scan. Pairs further away are priced every
   `runtime.cold_pair_every_scans` scans (default 4), in rotation.
+- **Fast loop for crypto up/down.** Up/down pairs (a few dozen) are left out of the
+  full scan and re-priced on their own loop every `runtime.updown_scan_interval_seconds`
+  (default 1 s; 0 puts them back in the full scan).
+- **Second-leg price cap.** After the first leg fills, the second leg is sent with a
+  limit that keeps the pair's loss within `recovery.max_completion_loss_per_contract`
+  (2¢) or within what selling the first leg back at its bid would lose, whichever is
+  larger. If the price has moved past the cap, the order does not fill and recovery
+  sells the first leg back.
 - **Unchanged books.** A pair with no edge whose two order books have not changed since
   its last pricing is skipped.
 - **Live re-check before every trade.** Scan prices come from one batch snapshot and can
@@ -229,6 +237,10 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
   disagreed 8 times, all when the price barely moved; 6 of those lose both legs of the
   usual trade. These pairs therefore need `arbitrage.updown_min_net_edge_pct` (1%)
   instead of the normal 0.1% minimum edge.
+- **No up/down trade near the window close.** In the last
+  `arbitrage.updown_min_seconds_to_close` seconds (default 300) of a window, prices jump
+  too fast to buy both legs (seen live: Kalshi NO 27¢ to 38¢ within one second, four
+  minutes before close). No new up/down trade is opened then.
 - **Settlement** relies on each venue's public market result; if one venue never reports,
   the position stays open as awaiting settlement. A voided or postponed game that one
   venue settles 50/50 also stays open until you resolve it by hand.
