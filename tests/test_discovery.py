@@ -72,18 +72,26 @@ async def test_kalshi_reads_only_new_markets_between_full_reads():
         {"ticker": "KXNEW-FAR", "title": "Too far", "status": "active",
          "close_time": (now + timedelta(hours=conn.window_hours + 5)).isoformat()},
     ]
+    # A 15-minute window created yesterday that opened just now.
+    opened = {"ticker": "KXBTC15M-OPENED", "title": "BTC up in next 15 mins?",
+              "status": "active", "close_time": (now + timedelta(minutes=14)).isoformat()}
     created_params = []
 
-    async def created_only(path, params=None):
-        assert "min_close_ts" not in params  # Kalshi rejects the combination
+    async def incremental(path, params=None):
+        # Kalshi rejects created-time and close-time filters together.
+        assert not ("min_close_ts" in params and "min_created_ts" in params)
         created_params.append(params)
-        return {"markets": new_rows, "cursor": ""}
+        rows = new_rows if "min_created_ts" in params else [opened]
+        return {"markets": rows, "cursor": ""}
 
-    conn.http.get_json = created_only
+    conn.http.get_json = incremental
     ids = {m.market_id for m in await _collect(conn)}
-    assert ids == {"KXTEST-0", "KXTEST-1", "KXNEW-1"}  # kept + new, far one dropped
-    assert conn.last_stats["mode"] == "incremental" and conn.last_stats["new"] == 1
-    assert len(created_params) == 1 and "min_created_ts" in created_params[0]
+    # kept + new + the window that just opened; the far one dropped
+    assert ids == {"KXTEST-0", "KXTEST-1", "KXNEW-1", "KXBTC15M-OPENED"}
+    assert conn.last_stats["mode"] == "incremental" and conn.last_stats["new"] == 2
+    assert sum("min_created_ts" in p for p in created_params) == 1
+    soon = [p for p in created_params if "max_close_ts" in p]
+    assert len(soon) == 1 and soon[0]["max_close_ts"] - soon[0]["min_close_ts"] == 3600
 
     conn._last_full -= 601  # full read due again: markets gone upstream disappear
     conn.http.get_json = _kalshi_server([5], 10, [])
