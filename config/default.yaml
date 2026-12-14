@@ -15,6 +15,7 @@ runtime:
   max_matches_per_scan: 8000         # approved pairs priced per scan; excess marks the scan partial
   cold_pair_margin: "0.03"           # pairs >3% from an arb are re-priced in rotation...
   cold_pair_every_scans: 4           # ...each one every 4th scan (1 = every pair every scan)
+  updown_scan_interval_seconds: 1.0  # crypto up/down pairs re-priced on their own loop (0 = off)
   stop_grace_seconds: 5              # wait for the in-flight scan before cancelling it
 
 database:
@@ -46,6 +47,7 @@ risk:
 arbitrage:
   min_net_edge_pct: "0.001"          # net profit / required capital; default 0.1%
   updown_min_net_edge_pct: "0.01"    # crypto up/down: feeds differ, ~0.7% of windows both legs lose
+  updown_min_seconds_to_close: 300   # no new up/down trade in the last 5 minutes (prices jump)
   max_net_edge_pct: "0.15"           # bigger edges are flagged suspicious, not traded
   max_contracts_per_opportunity: 2000
   depth_levels: 20                   # order-book levels examined per side

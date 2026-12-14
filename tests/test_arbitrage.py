@@ -186,3 +186,25 @@ def test_crypto_updown_pairs_need_the_higher_minimum_edge(tmp_path, clock):
     gated = {o.direction: o for o in engine.evaluate(updown, k, p, books)}["A"]
     assert gated.status is not OppStatus.EXECUTABLE
     assert any("below the 0.01 threshold" in r for r in gated.reasons)
+
+
+def test_no_new_updown_trade_near_the_window_close(tmp_path, clock):
+    engine = _engine(tmp_path, clock)
+    updown = _match().model_copy(update={"evidence": {"crypto_updown": True}})
+    books = _books()  # direction A: 0.40 + 0.50, a clear edge
+
+    def direction_a(minutes):
+        close = NOW + timedelta(minutes=minutes)
+        k = market(Venue.KALSHI, "K", "t", close=close)
+        p = market(Venue.POLYMARKET, "P", "t", close=close)
+        return {o.direction: o for o in engine.evaluate(updown, k, p, books)}["A"]
+
+    assert direction_a(10).status is OppStatus.EXECUTABLE
+    late = direction_a(4)
+    assert late.status is not OppStatus.EXECUTABLE
+    assert any("closes in 240s" in r for r in late.reasons)
+    # Other markets are not affected by the cutoff.
+    k = market(Venue.KALSHI, "K", "t", close=NOW + timedelta(minutes=4))
+    p = market(Venue.POLYMARKET, "P", "t", close=NOW + timedelta(minutes=4))
+    plain = {o.direction: o for o in engine.evaluate(_match(), k, p, books)}["A"]
+    assert plain.status is OppStatus.EXECUTABLE
