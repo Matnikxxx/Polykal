@@ -128,3 +128,27 @@ async def test_price_movement_never_fills_through_the_limit(tmp_path, clock):
             assert order.avg_price <= order.limit_price
             assert order.filled_qty <= 10
     assert "partial" in statuses or "unfilled" in statuses  # liquidity/price moved
+
+
+
+async def test_second_leg_capped_at_the_cheaper_of_completing_or_unwinding(tmp_path, clock):
+    settings, executor, recovery = _setup(tmp_path, clock)
+    # Polymarket YES bought at 0.40 first; Kalshi NO then jumps 0.50 -> 0.65,
+    # so the pair would cost 1.05 for a 1.00 payout.
+    jumped = _provider([_kalshi_no([("0.65", 100)])])
+
+    # Narrow first-leg spread (bid 0.39): selling back loses 0.02 < 0.05.
+    opp, books = make_opportunity(settings, clock)
+    books[(Venue.POLYMARKET, Side.YES)] = book(
+        Venue.POLYMARKET, "P", Side.YES, [("0.40", 100)], bids=[("0.39", 500)]
+    )
+    trade = await executor.execute(opp, 10, books, book_provider=jumped, recovery=recovery)
+    assert trade.legs[1].filled_qty == 0 and trade.legs[1].limit_price == Decimal("0.62")
+    assert trade.status == "aborted" and trade.leg_a_qty == trade.leg_b_qty == 0
+    assert trade.realized_pnl == Decimal("-0.10")  # 10 x (0.40 - 0.39)
+
+    # Wide first-leg spread (bid 0.30): completing at 0.65 loses less than selling.
+    opp, books = make_opportunity(settings, clock)
+    opp = opp.model_copy(update={"opportunity_id": "wide"})
+    trade = await executor.execute(opp, 10, books, book_provider=jumped, recovery=recovery)
+    assert trade.status == "hedged" and trade.legs[1].avg_price == Decimal("0.65")

@@ -411,14 +411,18 @@ class Scanner:
             counts["priced"] = len(pairs)
             self._check_stop()
             await self._prefetch(pairs)
-            # Pairs are priced concurrently; the book semaphore and the
-            # per-venue rate limiter cap the request rate.
-            await asyncio.gather(
-                *(
-                    self._evaluate_match(scan_id, d, k, p, counts)
-                    for d, k, p in pairs
+            # Pairs are priced concurrently, in chunks: thousands of ready tasks
+            # would hold the event loop for seconds and starve the up/down loop
+            # (seen live: 4 s from price check to trade). The book semaphore and
+            # the per-venue rate limiter cap the request rate.
+            chunk = 100
+            for i in range(0, len(pairs), chunk):
+                await asyncio.gather(
+                    *(
+                        self._evaluate_match(scan_id, d, k, p, counts)
+                        for d, k, p in pairs[i:i + chunk]
+                    )
                 )
-            )
 
             status = "complete" if complete and not scan_errors else "partial"
             self.repository.set_kv("last_successful_scan", self.clock.now().isoformat())
@@ -553,7 +557,6 @@ class Scanner:
         return out
 
     async def _evaluate_match(self, scan_id, decision, kalshi_market, poly_market, counts) -> None:
-        await asyncio.sleep(0)  # thousands of CPU-bound pairs: let the up/down loop run between them
         # Both books byte-identical to the last time this pair showed no edge:
         # the result cannot change, so skip parsing and pricing it again.
         sigs = tuple(
