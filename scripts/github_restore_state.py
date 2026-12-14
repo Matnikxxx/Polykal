@@ -139,7 +139,7 @@ def main() -> None:
         for item in artifacts
         if item.get("name") == STATE_ARTIFACT
         and not item.get("expired", False)
-        and str(item.get("workflow_run", {}).get("id", "")) != str(current_run_id)
+        and str((item.get("workflow_run") or {}).get("id", "")) != str(current_run_id)  # null once the run is deleted
     ]
 
     if not candidates:
