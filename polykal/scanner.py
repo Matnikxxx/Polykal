@@ -511,10 +511,16 @@ class Scanner:
         return counts
 
     async def _updown_loop(self, interval: float, done: asyncio.Event) -> None:
+        window, passes, pairs = time.monotonic(), 0, 0
         while not (self.stop_requested.is_set() or done.is_set()):
             started = time.monotonic()
+            if started - window >= 60:
+                log.info("Up/down loop: %d passes in %.0f s over %d pairs",
+                         passes, started - window, pairs)
+                window, passes = started, 0
             try:
-                await self.updown_pass()
+                pairs = (await self.updown_pass()).get("pairs", 0)
+                passes += 1
             except (StopRequested, asyncio.CancelledError):
                 return
             except Exception as exc:
