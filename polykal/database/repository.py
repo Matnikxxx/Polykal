@@ -478,6 +478,19 @@ class Repository:
 
     ACTIVE_STATUSES = ("open", "hedged", "partially_hedged", "unhedged")
 
+    def one_sided_since(self, since_iso: str) -> int:
+        """Trades since then where one leg filled and the other did not at entry
+        (recovery had to act). 'No exposure' aborts and rejections do not count."""
+        rows = self.db.query_all(
+            "SELECT payload_json FROM trades WHERE created_at >= ?", (since_iso,)
+        )
+        count = 0
+        for (payload,) in rows:
+            filled = (json.loads(payload).get("audit") or {}).get("entry_filled") or {}
+            if len(set(filled.values())) > 1:
+                count += 1
+        return count
+
     def has_active_position(self, match_id: str) -> bool:
         row = self.db.query_one(
             """

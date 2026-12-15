@@ -272,6 +272,10 @@ class ArbitrageEngine:
         # A book with no asks cannot be priced at all.
         if not first_book.asks or not second_book.asks:
             return None
+        # Deeper levels only cost more: if the two best asks already cost the
+        # payout, no size has an edge. Most pairs stop here (a third of scan CPU).
+        if first_book.asks[0].price + second_book.asks[0].price >= self.settings.arbitrage.settlement_payout:
+            return None
 
         min_edge = self.min_edge(match)
         sized, maximum = self.best_size(

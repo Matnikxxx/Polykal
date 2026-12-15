@@ -54,7 +54,10 @@ def test_both_directions_evaluated_with_full_costs(tmp_path, clock):
     k = market(Venue.KALSHI, "K", "t")
     p = market(Venue.POLYMARKET, "P", "t")
     opps = {o.direction: o for o in engine.evaluate(_match(), k, p, _books())}
-    assert set(opps) == {"A", "B"}
+    # B: best asks 0.62 + 0.61 >= 1.00, no size can profit: not priced at all.
+    assert set(opps) == {"A"}
+    opps.update({o.direction: o for o in engine.evaluate(
+        _match(), k, p, _books(ky="0.50", pn="0.49"))})  # B: 0.99 before costs
 
     a = opps["A"]
     assert a.leg_a.venue is Venue.POLYMARKET and a.leg_a.side is Side.YES

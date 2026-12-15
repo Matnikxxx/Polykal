@@ -40,6 +40,8 @@ risk:
   max_slippage_pct: "0.02"           # depth slippage / required capital
   max_spread: "0.25"                 # bid-ask spread on either leg (thin sports books are wide)
   duplicate_cooldown_seconds: 900    # same pair+direction cannot re-enter within this window
+  max_one_sided_per_hour: 3          # circuit breaker: this many one-sided entries in an hour stop new trades
+  venue_failure_cooldown_seconds: 30 # no new trade on a venue whose book read just failed
   max_book_age_seconds: 8            # older books are rejected as stale
   min_leg_liquidity_contracts: 5
   recovery_timeout_seconds: 300      # after this, unhedged exposure is force-recovered
@@ -97,6 +99,7 @@ execution:
   partial_fill_floor_pct: "0.35"     # kept for compatibility; fills now come from depth
   limit_slippage_ticks: 1            # IOC limit = worst quoted level + ticks
   refetch_second_leg_book: true      # use the live book for the second leg
+  thinner_leg_first: true            # buy the leg with less spare depth first (fewer one-sided fills)
   unwind_extra_slippage_ticks: 1     # recovery sells: limit = best bid - ticks
   max_unwind_attempts: 2             # recovery attempts per check
   rng_seed: null

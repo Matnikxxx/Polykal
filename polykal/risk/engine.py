@@ -123,6 +123,9 @@ class RiskEngine:
             opportunity.match_id, opportunity.direction, since
         )
         already_open = self.repository.has_active_position(opportunity.match_id)
+        one_sided = self.repository.one_sided_since(
+            (self.clock.now() - timedelta(hours=1)).isoformat()
+        )
 
         metrics = {
             "cash": str(cash),
@@ -146,6 +149,7 @@ class RiskEngine:
             "cost_per_contract": str(cpc),
             "duplicate": duplicate,
             "already_open": already_open,
+            "one_sided_last_hour": one_sided,
         }
 
         checks: list[tuple[bool, str]] = [
@@ -161,6 +165,10 @@ class RiskEngine:
             (already_open, "A position on this market pair is already open"),
             (duplicate, "Duplicate opportunity is inside the cooldown period"),
             (account["unhedged_exposure"] >= max_unhedged, "Maximum unhedged exposure reached"),
+            (
+                one_sided >= risk.max_one_sided_per_hour,
+                f"Circuit breaker: {one_sided} one-sided entries in the last hour",
+            ),
             (daily_pnl <= -max_daily_loss, "Maximum daily paper loss reached"),
             (drawdown >= risk.max_drawdown_pct, "Maximum drawdown reached"),
             (cash <= 0, "No paper cash is available"),

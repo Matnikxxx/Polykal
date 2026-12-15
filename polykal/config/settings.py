@@ -54,6 +54,11 @@ class RiskCfg(_M):
     max_drawdown_pct: Decimal = Decimal("0.15")
     min_contracts_per_trade: int = 1
     duplicate_cooldown_seconds: int = 900
+    # Circuit breaker: this many one-sided entries (a leg filled, the other not)
+    # within an hour stop new trades until the hour has passed.
+    max_one_sided_per_hour: int = 3
+    # No new trade on a venue whose order-book read failed this recently.
+    venue_failure_cooldown_seconds: int = 30
     max_book_age_seconds: float = 8.0
     min_leg_liquidity_contracts: int = 5
     max_capital_per_opportunity: Decimal = Decimal("50.00")
@@ -147,6 +152,7 @@ class ExecutionCfg(_M):
     latency_ms_max: int = 2000
     # Re-read the live book before the second leg (real price movement).
     refetch_second_leg_book: bool = True
+    thinner_leg_first: bool = True  # buy the leg with less spare depth first
 
 
 class RecoveryCfg(_M):

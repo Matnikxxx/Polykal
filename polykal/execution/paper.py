@@ -372,10 +372,19 @@ class PaperExecutor:
         )
         orders: list[OrderResult] = []
 
+        # Riskier leg first: the one whose displayed depth covers the order the
+        # fewest times. If it misses, nothing is held; the deep leg then almost
+        # always fills, so one-sided positions are rarer.
+        lead, follow = state.a, state.b
+        if cfg.thinner_leg_first:
+            cover = lambda q: D(q.available_qty) / D(max(1, approved_qty))  # noqa: E731
+            if cover(opportunity.leg_b) < cover(opportunity.leg_a):
+                lead, follow = state.b, state.a
+
         first_latency = await self.latency()
-        first_book = books.get((state.a.venue, state.a.side))
-        first = self.buy_leg(state.a, first_book, approved_qty, "entry", first_latency)
-        state.a.apply(first)
+        first_book = books.get((lead.venue, lead.side))
+        first = self.buy_leg(lead, first_book, approved_qty, "entry", first_latency)
+        lead.apply(first)
         orders.append(first)
 
         if cfg.legs_sequential:
@@ -386,7 +395,7 @@ class PaperExecutor:
         if second_qty > 0:
             second_latency = await self.latency()
             second_book = await self._book_for(
-                state.b, books, provider, cfg.refetch_second_leg_book
+                follow, books, provider, cfg.refetch_second_leg_book
             )
             # IOC cap: pay at most what keeps the loss per pair within the
             # recovery tolerance, or within what selling the first leg back at its
@@ -396,21 +405,21 @@ class PaperExecutor:
             tolerance = self.settings.recovery.max_completion_loss_per_contract
             if first_book is not None and first_book.bids:
                 exit_price = first_book.bids[0].price - D(cfg.unwind_extra_slippage_ticks) * TICK
-                tolerance = max(tolerance, state.a.avg_cost - exit_price)
+                tolerance = max(tolerance, lead.avg_cost - exit_price)
             cap = (
-                self.settings.arbitrage.settlement_payout + tolerance - state.a.avg_cost
+                self.settings.arbitrage.settlement_payout + tolerance - lead.avg_cost
             ).quantize(TICK, rounding=ROUND_FLOOR)
             second = self.buy_leg(
-                state.b, second_book, second_qty, "entry", second_latency, max_price=cap
+                follow, second_book, second_qty, "entry", second_latency, max_price=cap
             )
         else:
             second = self.simulate_order(
                 None, action="buy", qty=0, limit_price=D(0), purpose="entry",
-                leg="b", venue=state.b.venue, market_id=state.b.market_id,
-                side=state.b.side,
+                leg=follow.leg, venue=follow.venue, market_id=follow.market_id,
+                side=follow.side,
             )
             second.reason = "Not sent: first leg did not fill"
-        state.b.apply(second)
+        follow.apply(second)
         orders.append(second)
 
         entry_a, entry_b = state.a.qty, state.b.qty
