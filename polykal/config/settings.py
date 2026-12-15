@@ -68,6 +68,9 @@ class RiskCfg(_M):
 class ArbitrageCfg(_M):
     min_net_edge_pct: Decimal = Decimal("0.001")
     # Crypto up/down pairs settle on different price feeds (~0.7% both-lose).
+    # Off: venues read different price feeds and both legs lost on 2 of 50 live
+    # paper trades (windows where the price barely moved), more than the edge pays.
+    updown_trading: bool = False
     updown_min_net_edge_pct: Decimal = Decimal("0.01")
     # No new up/down trade this close to the window's end: prices jump.
     updown_min_seconds_to_close: int = 300

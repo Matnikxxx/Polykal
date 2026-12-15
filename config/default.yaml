@@ -46,6 +46,7 @@ risk:
 
 arbitrage:
   min_net_edge_pct: "0.001"          # net profit / required capital; default 0.1%
+  updown_trading: false              # crypto up/down off: both legs lost on 2 of 50 paper trades
   updown_min_net_edge_pct: "0.01"    # crypto up/down: feeds differ, ~0.7% of windows both legs lose
   updown_min_seconds_to_close: 300   # no new up/down trade in the last 5 minutes (prices jump)
   max_net_edge_pct: "0.15"           # bigger edges are flagged suspicious, not traded

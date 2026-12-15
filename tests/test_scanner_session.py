@@ -328,7 +328,7 @@ async def test_edge_gone_on_live_recheck_is_not_traded(tmp_path, clock):
 
 
 async def test_updown_pairs_are_priced_by_their_own_fast_pass(tmp_path, clock):
-    scanner = _scanner(tmp_path, clock, _connectors())
+    scanner = _scanner(tmp_path, clock, _connectors(), arbitrage={"updown_trading": True})
     await scanner._refresh_universe({}, [])
     u = scanner._universe
     u["pairs"] = [

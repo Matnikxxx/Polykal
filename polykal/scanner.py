@@ -399,6 +399,8 @@ class Scanner:
             scan_errors.extend(u["errors"])
 
             pairs = self._open_pairs(u["pairs"])
+            if not self.settings.arbitrage.updown_trading:  # not traded: do not price them
+                pairs = [x for x in pairs if not x[0].evidence.get("crypto_updown")]
             if self._fast_updown:  # priced every second by _updown_loop instead
                 pairs = [x for x in pairs if not x[0].evidence.get("crypto_updown")]
             limit = self.settings.runtime.max_matches_per_scan
@@ -682,7 +684,7 @@ class Scanner:
         reason = "completed"
         updown_interval = self.settings.runtime.updown_scan_interval_seconds
         updown_task, updown_done = None, asyncio.Event()
-        if not once and updown_interval > 0:
+        if not once and updown_interval > 0 and self.settings.arbitrage.updown_trading:
             self._fast_updown = True
             updown_task = asyncio.create_task(self._updown_loop(updown_interval, updown_done))
 

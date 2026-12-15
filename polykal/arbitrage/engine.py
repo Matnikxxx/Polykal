@@ -310,6 +310,8 @@ class ArbitrageEngine:
             )
         if match.status.value != "approved":
             reasons.append("Market equivalence is not approved")
+        if match.evidence.get("crypto_updown") and not self.settings.arbitrage.updown_trading:
+            reasons.append("Crypto up/down trading is off (arbitrage.updown_trading)")
         if match.evidence.get("crypto_updown"):
             closes = [
                 m.effective_close for m in (first_market, second_market) if m.effective_close
