@@ -237,6 +237,11 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
   disagreed 8 times, all when the price barely moved; 6 of those lose both legs of the
   usual trade. These pairs therefore need `arbitrage.updown_min_net_edge_pct` (1%)
   instead of the normal 0.1% minimum edge.
+- **Crypto up/down trading is off by default** (`arbitrage.updown_trading: false`). In
+  live paper sessions both legs lost on 2 of 50 trades (SOL 57.6053 -> 57.6143 and XRP
+  0.7482 -> 0.7483: Kalshi resolved Up, Polymarket Down), about 4%, which costs more than
+  the 1-3% edge earns. Up/down pairs are still matched but not priced or traded. Set it
+  to `true` to trade them again.
 - **No up/down trade near the window close.** In the last
   `arbitrage.updown_min_seconds_to_close` seconds (default 300) of a window, prices jump
   too fast to buy both legs (seen live: Kalshi NO 27¢ to 38¢ within one second, four

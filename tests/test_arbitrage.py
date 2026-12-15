@@ -172,7 +172,7 @@ def test_crypto_updown_pairs_need_the_higher_minimum_edge(tmp_path, clock):
         fees={"kalshi": {"taker_rate": "0", "maker_rate": "0"},
               "polymarket": {"unverified_fee_policy": "upper_bound",
                              "unverified_upper_bound_rate": "0"}},
-        arbitrage={"slippage_buffer_ticks": 0},
+        arbitrage={"slippage_buffer_ticks": 0, "updown_trading": True},
     )
     k = market(Venue.KALSHI, "K", "t")
     p = market(Venue.POLYMARKET, "P", "t")
@@ -188,8 +188,18 @@ def test_crypto_updown_pairs_need_the_higher_minimum_edge(tmp_path, clock):
     assert any("below the 0.01 threshold" in r for r in gated.reasons)
 
 
-def test_no_new_updown_trade_near_the_window_close(tmp_path, clock):
+def test_updown_trading_off_by_default(tmp_path, clock):
     engine = _engine(tmp_path, clock)
+    updown = _match().model_copy(update={"evidence": {"crypto_updown": True}})
+    k = market(Venue.KALSHI, "K", "t")
+    p = market(Venue.POLYMARKET, "P", "t")
+    a = {o.direction: o for o in engine.evaluate(updown, k, p, _books())}["A"]
+    assert a.status is not OppStatus.EXECUTABLE
+    assert any("up/down trading is off" in r for r in a.reasons)
+
+
+def test_no_new_updown_trade_near_the_window_close(tmp_path, clock):
+    engine = _engine(tmp_path, clock, arbitrage={"updown_trading": True})
     updown = _match().model_copy(update={"evidence": {"crypto_updown": True}})
     books = _books()  # direction A: 0.40 + 0.50, a clear edge
 
