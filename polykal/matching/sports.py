@@ -247,9 +247,22 @@ _US_TABLE_SERIES = {"KXNBA": "NBA", "KXNFL": "NFL", "KXMLB": "MLB", "KXNHL": "NH
 _POLY_US = {"nba": "NBA", "nfl": "NFL", "mlb": "MLB", "nhl": "NHL"}
 # KXNBAGAME-26DEC16LACCHA / KXNBASPREAD-26DEC13HOUCHI / KXEPLTOTAL-26DEC19LFCTOT:
 # base (league), kind, date, and a game code shared by a game's events.
-KALSHI_EVENT = re.compile(r"^(KX[A-Z0-9]*?)(GAME|MATCH|SPREAD|TOTAL)-(\d{2})([A-Z]{3})(\d{2})(\w*)$")
-_KINDS = {"GAME": "moneyline", "MATCH": "moneyline", "SPREAD": "spread", "TOTAL": "total"}
-_POLY_KINDS = {"moneyline": "moneyline", "spreads": "spread", "totals": "total"}
+KALSHI_EVENT = re.compile(
+    r"^(KX[A-Z0-9]*?)(GAME|MATCH|TEAMTOTAL|SPREAD|TOTAL)-(\d{2})([A-Z]{3})(\d{2})(\w*)$"
+)
+_KINDS = {"GAME": "moneyline", "MATCH": "moneyline", "SPREAD": "spread", "TOTAL": "total",
+          "TEAMTOTAL": "team_total"}
+_POLY_KINDS = {
+    "moneyline": "moneyline", "spreads": "spread", "totals": "total", "team_totals": "team_total",
+    # Periods: both venues count only that period's points, overtime excluded
+    # (rules checked 2026-12-15). Period winners are left out: Kalshi has a tie
+    # outcome. 2H / 4Q are left out: whether overtime counts is not stated alike.
+    "first_half_spreads": "1H:spread", "first_half_totals": "1H:total",
+    "first_half_team_totals": "1H:team_total",
+    "q1_spreads": "1Q:spread", "q2_spreads": "2Q:spread", "q3_spreads": "3Q:spread",
+    "q1_totals": "1Q:total", "q2_totals": "2Q:total", "q3_totals": "3Q:total",
+}
+_PAIRED_PERIODS = {"1H", "1Q", "2Q", "3Q"}
 OVER, UNDER = "OVER", "UNDER"
 _MONTHS = {m: i for i, m in enumerate(
     ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1
@@ -278,8 +291,13 @@ class GameInfo:
     two_way: bool              # one market, outcomes = the two teams (YES = teams[0] side)
     has_draw: bool             # a draw is a possible result
     us_league: str | None = None
-    kind: str = "moneyline"    # moneyline | spread (yes wins by > line) | total (vs line)
+    kind: str = "moneyline"    # [period:]moneyline | spread (yes wins by > line) | total | team_total
     line: Decimal | None = None
+    team: str | None = None    # team_total: whose points
+
+    @property
+    def base_kind(self) -> str:
+        return self.kind.rpartition(":")[2]
 
     def __repr__(self) -> str:
         line = f" {self.kind} {self.line}" if self.kind != "moneyline" else ""
@@ -292,6 +310,8 @@ def name_tokens(name: str) -> tuple[str, ...]:
     text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     text = text.casefold().replace("&", " ").replace("st.", "st")
     tokens = re.sub(r"[^a-z0-9]+", " ", text).split()
+    if len(tokens) > 1 and tokens[-1] == "st":  # "Fresno St." = Fresno State ("St. John's" = Saint)
+        tokens[-1] = "state"
     kept = tuple(t for t in tokens if t not in _STOP)
     return kept or tuple(tokens)
 
@@ -315,6 +335,8 @@ def names_match(a: str, b: str, us_league: str | None = None) -> bool:
         return False
     if ta == tb:
         return True
+    if ("state" in ta) != ("state" in tb):
+        return False  # Iowa vs Iowa State, Michigan vs Michigan State: different schools
     short, long = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
     if _prefix_cover(short, long):
         return True
@@ -344,9 +366,14 @@ def kalshi_event(event_id: str | None) -> tuple[str, str, date, str] | None:
     base, kind, yy, mon, dd, code = match.groups()
     if mon not in _MONTHS or any(tag in base + kind for tag in _NOT_MONEYLINE):
         return None
-    if _PERIOD.search(base):
-        return None  # first half / quarter / period markets are not full-game results
-    return base, _KINDS[kind], date(2000 + int(yy), _MONTHS[mon], int(dd)), f"{yy}{mon}{dd}{code}"
+    kind = _KINDS[kind]
+    if period := _PERIOD.search(base):
+        # KXNFL1HSPREAD: league KXNFL, first-half spread. Never paired with
+        # full-game markets; only periods both venues define alike.
+        if kind == "moneyline" or period.group(1) not in _PAIRED_PERIODS:
+            return None
+        base, kind = base[:period.start()], f"{period.group(1)}:{kind}"
+    return base, kind, date(2000 + int(yy), _MONTHS[mon], int(dd)), f"{yy}{mon}{dd}{code}"
 
 
 def kalshi_game(market: NormalizedMarket, participants: tuple[str, ...], has_draw: bool) -> GameInfo | None:
@@ -365,25 +392,59 @@ def kalshi_game(market: NormalizedMarket, participants: tuple[str, ...], has_dra
         return GameInfo(base, teams, game_date, yes, False, has_draw, us)
     if market.floor_strike is None:
         return None
-    if kind == "spread":  # "Houston wins by over 8.5 points"
-        team = re.split(r"\s+wins\s+by", label, maxsplit=1, flags=re.I)[0]
-        yes = next((t for t in teams if names_match(team, t, us)), None)
+    base_kind = kind.rpartition(":")[2]
+    team = None
+    if base_kind == "spread":  # "Houston wins by over 8.5 points"
+        name = re.split(r"\s+wins\s+by", label, maxsplit=1, flags=re.I)[0]
+        yes = next((t for t in teams if names_match(name, t, us)), None)
+    elif base_kind == "team_total":  # "Chicago over 7.5 points"
+        name, _, rest = label.partition(" over ")
+        team = next((t for t in teams if names_match(name, t, us)), None)
+        yes = OVER if team and rest else None
     else:  # "Over 252.5 points"
         yes = OVER if label.strip().casefold().startswith("over") else None
     if yes is None:
         return None
-    return GameInfo(base, teams, game_date, yes, False, False, us, kind, market.floor_strike)
+    return GameInfo(base, teams, game_date, yes, False, False, us, kind, market.floor_strike, team)
+
+
+_VS_TITLE = re.compile(r"^(.+?)\s+vs\.?\s+(.+?)(?:\s*\(W\))?(?::.*)?$")
+
+
+def _poly_teams(market: NormalizedMarket, us: str | None) -> tuple[str, str]:
+    """Participants, unless they are nicknames only: college football lists
+    ['Jaguars', 'Bulldogs'] while titles and outcomes say 'South Alabama vs.
+    Fresno State' (Kalshi: 'South Alabama', 'Fresno St.'). Then the named teams
+    from the title (or the outcomes) are used."""
+    teams = (market.participants[0], market.participants[1])
+    named = None
+    if match := _VS_TITLE.match(market.title or ""):
+        named = (match.group(1).strip(), match.group(2).strip())
+    elif len(market.outcomes) == 2 and not {o.casefold() for o in market.outcomes} & {"yes", "no", "over", "under"}:
+        named = (market.outcomes[0], market.outcomes[1])
+    if named and not any(names_match(n, t, us) for n in named for t in teams):
+        return named
+    return teams
 
 
 def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
     kind = _POLY_KINDS.get(market.sports_type or "")
     if kind is None or len(market.participants) != 2 or not market.game_start:
         return None
-    teams = (market.participants[0], market.participants[1])
     sport = (market.slug or "").split("-", 1)[0]
     us = _POLY_US.get(sport)
+    teams = _poly_teams(market, us)
     game_date = market.game_start.astimezone(EASTERN).date()
-    if kind == "spread":
+    base_kind = kind.rpartition(":")[2]
+    if base_kind == "team_total":  # "49ers Team Total: O/U 10.5", outcomes Over/Under
+        name = re.split(r"\s+team\s+total", market.title or "", maxsplit=1, flags=re.I)[0]
+        team = next((t for t in teams if names_match(name, t, us)), None)
+        first = (market.yes_label or "").strip().casefold()
+        yes = OVER if first == "over" else UNDER if first == "under" else None
+        if team is None or yes is None or market.line is None:
+            return None
+        return GameInfo(sport, teams, game_date, yes, True, False, us, kind, market.line, team)
+    if base_kind == "spread":
         # "Spread: Hornets (-2.5)", outcomes [Hornets, Bulls]: Hornets win by > 2.5.
         if market.line is None or market.line >= 0 or not market.yes_label:
             return None  # an underdog "+line" has no Kalshi equivalent
@@ -391,7 +452,7 @@ def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
         if yes is None:
             return None
         return GameInfo(sport, teams, game_date, yes, True, False, us, kind, -market.line)
-    if kind == "total":
+    if base_kind == "total":
         first = (market.yes_label or "").strip().casefold()
         yes = OVER if first == "over" else UNDER if first == "under" else None
         if yes is None or market.line is None:
@@ -510,7 +571,9 @@ def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
     if k.kind != "moneyline":
         if k.line != p.line:
             return None, f"Different lines: {k.line} vs {p.line}"
-        if k.kind == "total" or k.kind.startswith("prop:"):
+        if k.base_kind == "team_total" and not names_match(k.team or "", p.team or "", us):
+            return None, f"Different teams' totals: {k.team} vs {p.team}"
+        if k.base_kind in ("total", "team_total") or k.kind.startswith("prop:"):
             pol = "same" if k.yes == p.yes else "inverted"
             return pol, f"Kalshi YES = {k.yes} {k.line}; Polymarket first outcome = {p.yes} {p.line}"
         if names_match(k.yes, p.yes, us):

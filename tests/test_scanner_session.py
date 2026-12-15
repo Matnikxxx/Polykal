@@ -308,7 +308,7 @@ async def test_unchanged_no_edge_books_are_not_repriced(tmp_path, clock):
         c.book_signature = lambda m: version["v"]
     scanner = _scanner(tmp_path, clock, connectors, runtime={"cold_pair_every_scans": 1})
     first = await scanner.scan_once()
-    assert first["executed"] == 0 and first["opportunities"] > 0
+    assert first["executed"] == 0 and first["priced"] == 1
     calls = connectors[0].book_calls
     second = await scanner.scan_once()
     assert second.get("unchanged") == 1 and connectors[0].book_calls == calls
@@ -343,3 +343,31 @@ async def test_updown_pairs_are_priced_by_their_own_fast_pass(tmp_path, clock):
     fast = await scanner.updown_pass()
     assert fast["pairs"] == 1 and fast["executed"] == 1
     assert len(_q(scanner, "SELECT * FROM trades")) == 1
+
+
+async def test_held_pairs_are_not_rechecked_or_stored_again(tmp_path, clock):
+    connectors = _connectors()
+    scanner = _scanner(tmp_path, clock, connectors)
+    assert (await scanner.scan_once())["executed"] == 1
+    stored = len(_q(scanner, "SELECT * FROM opportunities"))
+    calls = connectors[0].book_calls
+    again = await scanner.scan_once()
+    assert again["executed"] == 0 and again.get("blocked") == 1
+    assert len(_q(scanner, "SELECT * FROM opportunities")) == stored
+    # Only the scan's own reads (pair + open position), no live re-check.
+    assert connectors[0].book_calls - calls <= 4
+
+
+
+async def test_no_trade_while_a_venue_book_read_is_failing(tmp_path, clock):
+    from tests.conftest import make_opportunity
+    scanner = _scanner(tmp_path, clock, _connectors())
+    opp, _ = make_opportunity(scanner.settings, clock)
+    assert scanner._entry_blocked(opp) is None
+    scanner.health.failure("kalshi_books", "HTTP 503")
+    assert "kalshi order books failing" in scanner._entry_blocked(opp)
+    clock.advance(31)  # past venue_failure_cooldown_seconds
+    assert scanner._entry_blocked(opp) is None
+    scanner.health.failure("kalshi_books", "HTTP 503")
+    scanner.health.success("kalshi_books")  # a later read worked
+    assert scanner._entry_blocked(opp) is None

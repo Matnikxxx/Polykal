@@ -100,3 +100,27 @@ def test_daily_loss_limit(tmp_path, clock):
     opp, _ = make_opportunity(settings, clock)
     assert "daily" in risk.evaluate(opp).reason
     assert Decimal(risk.evaluate(opp).metrics["daily_pnl"]) == Decimal("-60")
+
+
+async def test_circuit_breaker_after_one_sided_entries(tmp_path, clock):
+    """Three entries where one leg filled and the other did not, within an hour,
+    stop new trades; fully hedged trades and 'no exposure' misses do not count."""
+    from tests.test_execution import _kalshi_no, _provider
+    from polykal.execution.recovery import RecoveryManager
+
+    settings, repo, risk = _risk(tmp_path, clock, risk={"max_one_sided_per_hour": 2})
+    executor = PaperExecutor(settings, clock, sleep=no_sleep)
+    portfolio = PortfolioAccounting(repo, settings, clock)
+    recovery = RecoveryManager(settings, executor)
+    for i in range(2):
+        opp, books = make_opportunity(settings, clock)
+        opp = opp.model_copy(update={"opportunity_id": f"o{i}", "match_id": f"m{i}"})
+        # Second leg can fill only 4 of 10: one-sided at entry.
+        provider = _provider([_kalshi_no([("0.50", 4)]), _kalshi_no([("0.52", 100)])])
+        trade = await executor.execute(opp, 10, books, book_provider=provider, recovery=recovery)
+        portfolio.record(opp, trade)
+    assert repo.one_sided_since("2000-01-01") == 2
+
+    opp, _ = make_opportunity(settings, clock)
+    decision = risk.evaluate(opp.model_copy(update={"match_id": "fresh"}))
+    assert not decision.approved and "Circuit breaker" in decision.reason

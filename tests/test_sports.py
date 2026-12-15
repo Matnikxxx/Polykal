@@ -197,6 +197,51 @@ def test_period_markets_are_not_full_game_results():
         assert kalshi_event(ev) is None, ev
 
 
+def test_period_markets_pair_only_with_the_same_period():
+    from polykal.matching.sports import kalshi_event
+    assert kalshi_event("KXNFL1HSPREAD-26DEC20DALLAR")[:2] == ("KXNFL", "1H:spread")
+    assert kalshi_event("KXNFL3QTOTAL-26DEC20DALLAR")[:2] == ("KXNFL", "3Q:total")
+    assert kalshi_event("KXNFL1HTEAMTOTAL-26DEC20DALLAR")[:2] == ("KXNFL", "1H:team_total")
+    assert kalshi_event("KXNFLTEAMTOTAL-26DEC20DALLAR")[:2] == ("KXNFL", "team_total")
+
+
+def test_team_totals_and_first_half_spreads(tmp_path):
+    from decimal import Decimal
+    code = "26DEC13HOUCHI"
+    kalshi = _nba_game()
+    tt = _k(f"KXNBATEAMTOTAL-{code}", "HOU111", "Houston over 110.5 points")
+    sp = _k(f"KXNBA1HSPREAD-{code}", "HOU4", "Houston wins by over 3.5 points")
+    kalshi += [tt.model_copy(update={"floor_strike": Decimal("110.5")}),
+               sp.model_copy(update={"floor_strike": Decimal("3.5")})]
+    poly = [
+        _poly_line("tt-hou", "team_totals", ("Over", "Under"), "110.5")
+        .model_copy(update={"title": "Rockets Team Total: O/U 110.5"}),
+        _poly_line("tt-chi", "team_totals", ("Over", "Under"), "110.5")  # the other team
+        .model_copy(update={"title": "Bulls Team Total: O/U 110.5"}),
+        _poly_line("h1", "first_half_spreads", ("Rockets", "Bulls"), "-3.5")
+        .model_copy(update={"title": "1H Spread: Rockets (-3.5)"}),
+        _poly_line("full", "spreads", ("Rockets", "Bulls"), "-3.5"),  # full game: no pair
+        _poly_line("ml", "moneyline", ("Rockets", "Bulls"), "0").model_copy(update={"line": None}),
+    ]
+    approved = _pairs(_matcher(tmp_path).match_all(kalshi, poly))
+    assert (f"KXNBATEAMTOTAL-{code}-HOU111", "tt-hou", "same") in approved
+    assert (f"KXNBA1HSPREAD-{code}-HOU4", "h1", "same") in approved
+    assert not any(p in ("tt-chi", "full") for _, p, _ in approved)
+
+
+def test_college_teams_listed_by_nickname_use_the_title_names(tmp_path):
+    ev = "KXNCAAFGAME-26DEC16USAFRES"
+    kalshi = [_k(ev, "USA", "South Alabama"), _k(ev, "FRES", "Fresno St.")]
+    start = datetime(2026, 12, 17, 0, 30, tzinfo=timezone.utc)
+    poly = [_p("cfb-ml", "pe-cfb", ("Jaguars", "Bulldogs"), start,
+               outcomes=("South Alabama", "Fresno State"), slug="cfb-sala-frest-2026-12-16")
+            .model_copy(update={"title": "South Alabama vs. Fresno State"})]
+    approved = _pairs(_matcher(tmp_path).match_all(kalshi, poly))
+    assert (f"{ev}-USA", "cfb-ml", "same") in approved  # "Fresno St." = "Fresno State"
+    from polykal.matching.sports import names_match
+    assert not names_match("Iowa St.", "Iowa") and not names_match("Michigan", "Michigan State")
+
+
 def _soccer_game(code, home, away, prefix, event):
     """Kalshi 3-way game + Polymarket game under a league slug prefix."""
     ev = f"KXEPLGAME-26DEC26{code}"

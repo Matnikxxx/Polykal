@@ -7,7 +7,7 @@ import time
 import zlib
 from decimal import Decimal
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -583,6 +583,13 @@ class Scanner:
         for opportunity in opportunities:
             opportunity.scan_id = scan_id
             counts["opportunities"] += 1
+            if opportunity.qualified and (why := self._entry_blocked(opportunity)):
+                # Held pairs stay "executable" scan after scan: skip the live
+                # re-check and do not store them again (it grew the database
+                # to 1 GB in a 5-hour session).
+                counts["blocked"] = counts.get("blocked", 0) + 1
+                log.debug("Skipped %s: %s", opportunity.label, why)
+                continue
             if opportunity.qualified or opportunity.net_profit > 0:
                 # Thousands of pairs are priced every few seconds; only
                 # near-misses (positive edge) and executables are stored.
@@ -667,6 +674,26 @@ class Scanner:
                 raise
             self.portfolio.record(opportunity, trade, self.session_id)
             counts["executed"] += 1
+
+    def _entry_blocked(self, opportunity) -> str | None:
+        """Cheap reasons not to trade, checked before the live re-check."""
+        risk = self.settings.risk
+        if self.repository.has_active_position(opportunity.match_id):
+            return "position already open on this pair"
+        since = self.clock.now() - timedelta(seconds=risk.duplicate_cooldown_seconds)
+        if self.repository.duplicate_recent(
+            opportunity.match_id, opportunity.direction, since.isoformat()
+        ):
+            return "pair traded inside the cooldown"
+        now = self.clock.now()
+        for leg in (opportunity.leg_a, opportunity.leg_b):
+            health = self.health.components.get(f"{leg.venue.value}_books")
+            if (
+                health is not None and not health.healthy and health.last_failure
+                and (now - health.last_failure).total_seconds() < risk.venue_failure_cooldown_seconds
+            ):
+                return f"{leg.venue.value} order books failing: {health.message}"
+        return None
 
     async def run(self, once: bool = False) -> str:
         """Scan until stopped. Returns the reason the loop ended."""

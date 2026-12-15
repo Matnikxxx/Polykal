@@ -110,13 +110,23 @@ between scans was 6–15 s (median 9 s); it is longest while a background refres
   (2¢) or within what selling the first leg back at its bid would lose, whichever is
   larger. If the price has moved past the cap, the order does not fill and recovery
   sells the first leg back.
+- **Quick reject.** A pair whose two best asks already add up to the payout or more is
+  dropped before any size or fee maths.
+- **Held pairs skipped.** A pair with an open position, inside the duplicate cooldown, or
+  on a venue whose book read failed in the last `risk.venue_failure_cooldown_seconds`
+  (30 s) is neither re-checked nor saved again. This keeps the database small.
+- **Thinner leg first.** With `execution.thinner_leg_first: true` the leg with less spare
+  depth (available / needed) is bought first, so the leg most likely to miss is tried
+  before money is committed to the other one.
+- **Circuit breaker.** After `risk.max_one_sided_per_hour` (3) trades in the last hour
+  whose first fills were one-sided, new entries stop until the hour rolls over.
 - **Unchanged books.** A pair with no edge whose two order books have not changed since
   its last pricing is skipped.
 - **Live re-check before every trade.** Scan prices come from one batch snapshot and can
   be seconds old. Before a paper trade both books are read again live and the
   opportunity is re-priced. It trades only if the same direction still passes every
   rule; otherwise it is counted as rejected (`gone_on_recheck`).
-- Order books are fetched in batches: Order books are fetched in batches: one Kalshi request per 100
+- Order books are fetched in batches: one Kalshi request per 100
   markets (`/markets/orderbooks`) and one Polymarket request per 500 (read-only
   `POST /books`). The Polymarket NO book is the mirror of the YES book, so one book per
   market is enough.
@@ -168,7 +178,12 @@ cricket and esports.
   a player who does not play resolves No / Under. Check the exact scope before relying
   on touchdown props: Polymarket's rules leave out defensive and special-teams
   touchdowns.
-- **Not matched yet:** corners, halves and other game markets. They are
+- **Game lines:** moneyline, spread, total and team total, plus first-half and
+  first/second/third-quarter spreads and totals. A period market pairs only with the
+  same period. College teams listed by nickname use the names in the title. "St." at the
+  end of a name means State; "Iowa" never pairs with "Iowa State".
+- **Not matched yet:** corners, period moneylines, second half / fourth quarter and other
+  game markets. They are
   downloaded but the two venues word them too differently to pair safely. Translated
   team names (e.g. "Munich" vs "München") are not matched.
 - Turn sports off with `universe.include_sports: false`.

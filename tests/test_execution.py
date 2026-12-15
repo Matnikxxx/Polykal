@@ -152,3 +152,16 @@ async def test_second_leg_capped_at_the_cheaper_of_completing_or_unwinding(tmp_p
     opp = opp.model_copy(update={"opportunity_id": "wide"})
     trade = await executor.execute(opp, 10, books, book_provider=jumped, recovery=recovery)
     assert trade.status == "hedged" and trade.legs[1].avg_price == Decimal("0.65")
+
+
+async def test_thinner_leg_is_bought_first(tmp_path, clock):
+    settings, executor, recovery = _setup(tmp_path, clock)
+    opp, books = make_opportunity(settings, clock)
+    # Kalshi NO (leg b) shows far less spare depth than Polymarket YES.
+    opp = opp.model_copy(update={
+        "leg_a": opp.leg_a.model_copy(update={"available_qty": 500}),
+        "leg_b": opp.leg_b.model_copy(update={"available_qty": 12}),
+    })
+    trade = await executor.execute(opp, 10, books, recovery=recovery)
+    assert [o.leg for o in trade.legs] == ["b", "a"]
+    assert trade.status == "hedged" and trade.leg_a_qty == trade.leg_b_qty == 10
