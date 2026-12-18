@@ -57,6 +57,9 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    - `max_capital_per_opportunity` [50]
    - `recovery_policy` [auto]: auto | complete | reduce | wait
    - `restore_state` [true]: `false` starts a brand-new paper account
+   - `keep_running` [false]: when the session finishes, the run starts the next session
+     with the same settings (restoring state), again and again. To stop, cancel the
+     running session: a cancelled or failed run does not start another.
 4. To stop early press **Cancel workflow**. The session stops at a safe point, records
    the session and an equity snapshot, then the always-run steps build the dashboard and
    upload the state.

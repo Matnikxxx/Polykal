@@ -1,7 +1,8 @@
 name: PolyKal Paper Session
 
 # Manual start only (Actions tab -> "PolyKal Paper Session" -> "Run workflow").
-# There is deliberately no schedule/cron trigger.
+# There is deliberately no schedule/cron trigger. With keep_running a finished
+# session starts the next one itself; cancel the running session to stop.
 on:
   workflow_dispatch:
     inputs:
@@ -47,6 +48,10 @@ on:
         options:
           - "true"
           - "false"
+      keep_running:
+        description: "When the session finishes, start the next one with the same settings (cancel a run to stop)."
+        type: boolean
+        default: false
 
 # One session at a time. A second run waits in the queue; it never cancels
 # the running session (cancel-in-progress: false).
@@ -56,7 +61,7 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
+  actions: write  # read artifacts; keep_running starts the next run
 
 jobs:
   paper-session:
@@ -164,3 +169,22 @@ jobs:
             logs/
           retention-days: 30
           if-no-files-found: warn
+
+      # Only after a session that finished normally: a cancelled or failed run
+      # ends the chain.
+      - name: Start next session
+        if: ${{ success() && inputs.keep_running }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh workflow run polykal-paper-session.yml
+          --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
+          -f session_minutes="${{ inputs.session_minutes }}"
+          -f scan_interval_seconds="${{ inputs.scan_interval_seconds }}"
+          -f discovery_interval_seconds="${{ inputs.discovery_interval_seconds }}"
+          -f collect_samples=false
+          -f min_net_edge_pct="${{ inputs.min_net_edge_pct }}"
+          -f max_capital_per_opportunity="${{ inputs.max_capital_per_opportunity }}"
+          -f recovery_policy="${{ inputs.recovery_policy }}"
+          -f restore_state=true
+          -f keep_running=true
