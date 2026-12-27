@@ -168,6 +168,10 @@ async def test_report_contains_all_sections(tmp_path, clock):
     assert yaml.safe_load((out / "review_queue.yaml").read_text()) == {"mappings": []}
     assert (out / "orders.csv").read_text().count("\n") == 3
     assert "equity" in step_summary_markdown(summary)
+    size = {r["measure"]: r["value"] for r in summary["trade_size"]}
+    assert size["Trades"] == 1 and size["Filled in full"] == "100%"
+    assert any(k.startswith("Size limited by ") for k in size)
+    assert "Trade size" in page and "Trade size" in step_summary_markdown(summary)
 
 
 def test_report_without_database(tmp_path):

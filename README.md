@@ -65,6 +65,10 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    the session and an equity snapshot, then the always-run steps build the dashboard and
    upload the state.
 5. Download the `polykal-report-<run id>` artifact and open `reports/index.html`.
+   The **Trade size** table (Trades & orders tab, also on the run's summary page) shows
+   what capped each trade: the $ cap per trade, order book depth, cash, or the total /
+   per-site exposure limits, and how many trades filled in full. `fills.csv` has one row
+   per trade.
    `summary.json`, CSV files and `review_queue.yaml` are next to it. A short summary is
    also shown on the run page.
 
