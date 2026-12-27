@@ -208,6 +208,9 @@ class SportsCfg(_M):
     # Sports settle on the official league result, so differing source URLs
     # on the two venues do not block a sports match.
     trust_official_results: bool = True
+    # Off: when a player sits out, Kalshi pays a fair price but Polymarket
+    # resolves No/Under, and those pairs lost money in paper sessions.
+    player_props: bool = False
 
 
 class Settings(_M):
