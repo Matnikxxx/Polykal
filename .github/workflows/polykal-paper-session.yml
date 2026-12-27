@@ -27,9 +27,9 @@ on:
         required: true
         default: "0.001"
       max_capital_per_opportunity:
-        description: "Maximum paper dollars committed to one opportunity."
+        description: "Maximum paper dollars committed to one opportunity (one-off runs; keep_running uses config)."
         required: true
-        default: "50"
+        default: "100"
       recovery_policy:
         description: "What to do with one-sided fills."
         required: true
@@ -128,7 +128,9 @@ jobs:
           SCAN_INTERVAL_SECONDS: ${{ inputs.scan_interval_seconds }}
           POLYKAL_DISCOVERY_INTERVAL_SECONDS: ${{ inputs.discovery_interval_seconds }}
           POLYKAL_MIN_NET_EDGE_PCT: ${{ inputs.min_net_edge_pct }}
-          POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY: ${{ inputs.max_capital_per_opportunity }}
+          # keep_running sessions take the cap from config/default.yaml
+          # (risk.max_capital_per_opportunity), so a change there reaches the chain.
+          POLYKAL_MAX_CAPITAL_PER_OPPORTUNITY: ${{ !inputs.keep_running && inputs.max_capital_per_opportunity || '' }}
           POLYKAL_RECOVERY_POLICY: ${{ inputs.recovery_policy }}
           POLYKAL_RUN_ID: ${{ github.run_id }}
           POLYKAL_RUN_NUMBER: ${{ github.run_number }}

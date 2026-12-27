@@ -26,8 +26,8 @@ capital:
   reporting_currency: USD
 
 risk:
-  max_risk_per_trade_pct: "0.05"     # capital per opportunity as a fraction of capital
-  max_capital_per_opportunity: "50.00"  # absolute cap per opportunity (the lower cap wins)
+  max_risk_per_trade_pct: "0.10"     # capital per opportunity as a fraction of capital
+  max_capital_per_opportunity: "100.00"  # absolute cap per opportunity (the lower cap wins)
   max_position_contracts: 500        # contracts per position
   max_concurrent_positions: 100      # simultaneous open arbitrage positions
   max_total_exposure_pct: "0.90"     # invested capital / capital
