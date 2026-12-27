@@ -54,7 +54,8 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
      the background; price scans in between reuse the last match list
    - `collect_samples` [false]: save real sports market samples (see *Sports*)
    - `min_net_edge_pct` [0.001]
-   - `max_capital_per_opportunity` [50]
+   - `max_capital_per_opportunity` [100]: one-off runs only; `keep_running` sessions use
+     `risk.max_capital_per_opportunity` in `config/default.yaml`
    - `recovery_policy` [auto]: auto | complete | reduce | wait
    - `restore_state` [true]: `false` starts a brand-new paper account
    - `keep_running` [false]: when the session finishes, the run starts the next session
