@@ -160,7 +160,8 @@ class RecoveryManager:
         if filled <= 0:
             return RecoveryStep(attempt, "complete", "skipped", need, "No executable depth")
         fee = self.executor.fees.taker_fee(
-            leg.venue, filled, quote.vwap, series=leg.event_id, category=leg.category
+            leg.venue, filled, quote.vwap, series=leg.event_id, category=leg.category,
+            fee_rate=leg.fee_rate,
         ).amount
         cost = quote.vwap * D(filled)
         ok, pair_cost = self.completion_economics(state, long_leg, cost, D(filled), fee)
@@ -213,6 +214,7 @@ class RecoveryManager:
             event_id=leg.event_id,
             category=leg.category,
             latency_ms=latency,
+            fee_rate=leg.fee_rate,
         )
         pnl = leg.apply(order)
         return RecoveryStep(

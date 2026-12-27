@@ -60,12 +60,14 @@ arbitrage:
 
 fees:
   kalshi:
-    taker_rate: "0.00"               # fees off (real Kalshi taker rate is 0.07): fee = ceil_cent(rate * C * P * (1 - P))
+    taker_rate: "0.07"               # real Kalshi taker rate: fee = ceil_cent(rate * C * P * (1 - P))
     maker_rate: "0.00"
     per_series_taker_rate: {}        # e.g. {KXBTCD: "0.035"}
     settlement_fee_per_contract: "0.00"
   polymarket:
-    taker_rate: "0.00"
+    # Each market's own feeSchedule rate is used (sports 0.05, many others 0.01,
+    # geopolitics 0). This rate applies only when a market publishes none.
+    taker_rate: "0.05"
     fee_basis: symmetric             # symmetric: rate*C*P*(1-P); notional: rate*C*P
     per_category_taker_rate: {}      # verified per-category rates count as reliable
     gas_cost_per_trade: "0.00"
@@ -143,4 +145,5 @@ sports:
   # e.g. [KXNFL, nfl] (Kalshi league base or Polymarket league prefix).
   review_sports: []
   trust_official_results: true       # league result decides both venues; source URLs may differ
+  exclude_sports: [KXESOCCER]         # FIFA video-game soccer: lost money in paper sessions
   player_props: false                # off: a player who sits out settles differently on each venue

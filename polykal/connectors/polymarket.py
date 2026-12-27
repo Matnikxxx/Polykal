@@ -113,6 +113,13 @@ class PolymarketConnector(MarketDataConnector):
         condition_id = str(raw.get("conditionId") or raw.get("id") or "")
 
         category = raw.get("category")
+        schedule = raw.get("feeSchedule")
+        if raw.get("feesEnabled") is False:
+            fee_rate = D(0)
+        elif isinstance(schedule, dict) and schedule.get("rate") is not None and schedule.get("exponent", 1) == 1:
+            fee_rate = D(str(schedule["rate"]))
+        else:
+            fee_rate = None  # unknown: the configured taker_rate applies
         events = raw.get("events") or ([event] if event else [])
         if not category and events and isinstance(events[0], dict):
             category = events[0].get("category")
@@ -150,6 +157,7 @@ class PolymarketConnector(MarketDataConnector):
             title=str(raw.get("question") or condition_id),
             description=raw.get("description"),
             category=category,
+            fee_rate=fee_rate,
             status=status,
             outcomes=[str(o) for o in outcomes] or ["YES", "NO"],
             yes_token=yes_token,

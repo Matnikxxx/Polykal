@@ -272,6 +272,8 @@ def test_same_city_names_in_another_sport_are_not_candidates(tmp_path):
     approved = _pairs(decisions)
     assert len(approved) == 18  # 6 games x (home, away, draw)
     assert not any(p.startswith("cod1") for _, p, _ in approved)
+    off = _pairs(_matcher(tmp_path, exclude_sports=["KXEPL"]).match_all(kalshi, poly))
+    assert not off  # excluded league never pairs
 
 
 def test_player_props_pair_on_player_stat_and_line(tmp_path):
@@ -327,3 +329,15 @@ def test_threshold_props_get_their_line_from_the_market_type():
                                   "title": "Davide Frattesi: 2+ goals"})
     assert polymarket_prop(goals).line == Decimal("1.5")
     assert player_key("José Álvarez-Ruiz") == "jose alvarez ruiz"
+
+
+def test_reserve_sides_and_derbies_pick_the_right_team():
+    from polykal.matching.sports import names_match, pick_team
+    assert not names_match("Sporting CP", "Sporting CP B")
+    assert not names_match("Arsenal", "Arsenal Women") and names_match("Arsenal W", "Arsenal Women")
+    derby = ("RCD Espanyol de Barcelona", "FC Barcelona")
+    assert pick_team("Barcelona", derby) == "FC Barcelona"
+    assert pick_team("Espanyol", derby) == "RCD Espanyol de Barcelona"
+    assert pick_team("RCD Espanyol de Barcelona", ("Espanyol", "Barcelona")) == "Espanyol"
+    assert pick_team("Tōkyō Verdy", ("Tokyo V", "FC Tokyo")) == "Tokyo V"
+    assert names_match("Machida Z", "FC Machida Zelvia") and names_match("FC Machida Zelvia", "Machida Z")

@@ -273,8 +273,11 @@ _NOT_MONEYLINE = ("EXACT", "SERIESGAME", "GAMES", "MATCHUP", "GAME7", "ALLSTAR",
 _STOP = {
     "fc", "afc", "cf", "sc", "ac", "cd", "club", "the", "de", "fk", "sk", "bk", "if",
     "sv", "ssc", "ca", "cp", "sd", "ud", "rc", "rcd", "vfb", "vfl", "tsg", "us", "as",
-    "and", "bc", "hc", "women", "w", "u21", "u23",
+    "and", "bc", "hc",
 }
+# A reserve, youth or women's side is a different team from the senior side.
+_SQUAD = {"b": "b", "ii": "b", "w": "women", "women": "women", "u17": "u17", "u18": "u18",
+          "u19": "u19", "u20": "u20", "u21": "u21", "u23": "u23", "reserves": "b"}
 
 
 def _is_tie(label: str | None) -> bool:
@@ -337,7 +340,18 @@ def names_match(a: str, b: str, us_league: str | None = None) -> bool:
         return True
     if ("state" in ta) != ("state" in tb):
         return False  # Iowa vs Iowa State, Michigan vs Michigan State: different schools
-    short, long = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    squad_a = {_SQUAD[t] for t in ta[1:] if t in _SQUAD}
+    squad_b = {_SQUAD[t] for t in tb[1:] if t in _SQUAD}
+    if squad_a != squad_b:
+        return False  # Sporting CP vs Sporting CP B, Arsenal vs Arsenal Women
+    ta = tuple(t for t in ta if t not in _SQUAD) or ta
+    tb = tuple(t for t in tb if t not in _SQUAD) or tb
+    if len(ta) == len(tb):  # same length: either order ("Stade Brest 29" ~ "Stade Brestois 29")
+        return _cover(ta, tb) or _cover(tb, ta)
+    return _cover(ta, tb) if len(ta) < len(tb) else _cover(tb, ta)
+
+
+def _cover(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
     if _prefix_cover(short, long):
         return True
     # Single-letter disambiguators ("Los Angeles C"): city tokens + initial.
@@ -396,10 +410,10 @@ def kalshi_game(market: NormalizedMarket, participants: tuple[str, ...], has_dra
     team = None
     if base_kind == "spread":  # "Houston wins by over 8.5 points"
         name = re.split(r"\s+wins\s+by", label, maxsplit=1, flags=re.I)[0]
-        yes = next((t for t in teams if names_match(name, t, us)), None)
+        yes = pick_team(name, teams, us)
     elif base_kind == "team_total":  # "Chicago over 7.5 points"
         name, _, rest = label.partition(" over ")
-        team = next((t for t in teams if names_match(name, t, us)), None)
+        team = pick_team(name, teams, us)
         yes = OVER if team and rest else None
     else:  # "Over 252.5 points"
         yes = OVER if label.strip().casefold().startswith("over") else None
@@ -438,7 +452,7 @@ def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
     base_kind = kind.rpartition(":")[2]
     if base_kind == "team_total":  # "49ers Team Total: O/U 10.5", outcomes Over/Under
         name = re.split(r"\s+team\s+total", market.title or "", maxsplit=1, flags=re.I)[0]
-        team = next((t for t in teams if names_match(name, t, us)), None)
+        team = pick_team(name, teams, us)
         first = (market.yes_label or "").strip().casefold()
         yes = OVER if first == "over" else UNDER if first == "under" else None
         if team is None or yes is None or market.line is None:
@@ -448,7 +462,7 @@ def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
         # "Spread: Hornets (-2.5)", outcomes [Hornets, Bulls]: Hornets win by > 2.5.
         if market.line is None or market.line >= 0 or not market.yes_label:
             return None  # an underdog "+line" has no Kalshi equivalent
-        yes = next((t for t in teams if names_match(market.yes_label, t, us)), None)
+        yes = pick_team(market.yes_label, teams, us)
         if yes is None:
             return None
         return GameInfo(sport, teams, game_date, yes, True, False, us, kind, -market.line)
@@ -459,14 +473,14 @@ def polymarket_game(market: NormalizedMarket) -> GameInfo | None:
             return None
         return GameInfo(sport, teams, game_date, yes, True, False, us, kind, market.line)
     if market.yes_label:  # named outcomes: team vs team, YES = first outcome
-        yes = next((t for t in teams if names_match(market.yes_label, t, us)), None)
+        yes = pick_team(market.yes_label, teams, us)
         if yes is None:
             return None
         return GameInfo(sport, teams, game_date, yes, True, False, us)
     label = market.group_label or ""
     if _is_tie(label):
         return GameInfo(sport, teams, game_date, TIE, False, True, us)
-    yes = next((t for t in teams if names_match(label, t, us)), None)
+    yes = pick_team(label, teams, us)
     if yes is None:
         return None
     return GameInfo(sport, teams, game_date, yes, False, True, us)
@@ -559,6 +573,34 @@ def same_teams(k: GameInfo, p: GameInfo) -> bool:
     )
 
 
+def _lead(a: str, b: str) -> int:
+    """Where the shorter name starts inside the longer one (0 = at the front)."""
+    ta, tb = name_tokens(a), name_tokens(b)
+    short, long = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    return next((i for i, u in enumerate(long) if u.startswith(short[0])), len(long)) if short else 99
+
+
+def pick_team(name: str | None, teams, us: str | None = None) -> str | None:
+    """The one participant `name` refers to. In Espanyol vs Barcelona, "FC Barcelona"
+    and "RCD Espanyol de Barcelona" fit both: the name that starts alike wins."""
+    found = [t for t in teams if names_match(name or "", t, us)]
+    if len(found) > 1:
+        exact = [t for t in found if name_tokens(t) == name_tokens(name or "")]
+        if exact:
+            found = exact
+        else:  # starts alike first, then the more specific name ("Tokyo V" over "FC Tokyo")
+            rank = lambda t: (_lead(name or "", t), -len(name_tokens(t)))
+            best = min(rank(t) for t in found)
+            found = [t for t in found if rank(t) == best]
+    return found[0] if len(found) == 1 else None
+
+
+def _is_team(k: GameInfo, name: str, label: str, us: str | None) -> bool:
+    """Kalshi team `name` and Polymarket `label` are the same side of this game."""
+    team = pick_team(label, k.teams, us)
+    return team is not None and team == pick_team(name, k.teams, us)
+
+
 def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
     """('same'|'inverted', reason) when the YES outcomes line up, else (None, reason)."""
     if abs((k.game_date - p.game_date).days) > 1:
@@ -571,12 +613,12 @@ def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
     if k.kind != "moneyline":
         if k.line != p.line:
             return None, f"Different lines: {k.line} vs {p.line}"
-        if k.base_kind == "team_total" and not names_match(k.team or "", p.team or "", us):
+        if k.base_kind == "team_total" and not _is_team(k, k.team or "", p.team or "", us):
             return None, f"Different teams' totals: {k.team} vs {p.team}"
         if k.base_kind in ("total", "team_total") or k.kind.startswith("prop:"):
             pol = "same" if k.yes == p.yes else "inverted"
             return pol, f"Kalshi YES = {k.yes} {k.line}; Polymarket first outcome = {p.yes} {p.line}"
-        if names_match(k.yes, p.yes, us):
+        if _is_team(k, k.yes, p.yes, us):
             return "same", f"Both pay YES if {k.yes} wins by more than {k.line}"
         return None, f"Different spread sides: {k.yes} vs {p.yes}"
     if k.has_draw != p.has_draw:
@@ -584,7 +626,7 @@ def pair_polarity(k: GameInfo, p: GameInfo) -> tuple[str | None, str]:
     if k.yes == TIE or p.yes == TIE:
         return ("same", "Both pay YES on a draw") if k.yes == p.yes else (
             None, "Draw market vs team market")
-    if names_match(k.yes, p.yes, us):
+    if _is_team(k, k.yes, p.yes, us):
         return "same", f"Both pay YES if {k.yes} wins"
     if p.two_way and not k.has_draw:
         return "inverted", f"Kalshi YES = {k.yes} wins = Polymarket NO (first outcome {p.yes})"

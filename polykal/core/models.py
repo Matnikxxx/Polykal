@@ -80,6 +80,7 @@ class NormalizedMarket(Base):
     participants: list[str] = Field(default_factory=list)
     group_label: str | None = None
     line: Decimal | None = None  # spread / total line (Polymarket "line")
+    fee_rate: Decimal | None = None  # Polymarket taker rate from the market's feeSchedule
     fetched_at: datetime
 
     @property
@@ -178,6 +179,7 @@ class LegQuote(Base):
     title: str | None = None
     event_id: str | None = None
     category: str | None = None
+    fee_rate: Decimal | None = None
 
 
 class OppStatus(str, Enum):

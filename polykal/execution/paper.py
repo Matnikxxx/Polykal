@@ -53,6 +53,7 @@ class LegState:
     realized: Decimal = D(0)
     event_id: str | None = None
     category: str | None = None
+    fee_rate: Decimal | None = None
     close_time: datetime | None = None
     title: str | None = None
 
@@ -123,6 +124,7 @@ def leg_state_from_quote(name: str, quote: LegQuote) -> LegState:
         token=quote.token,
         event_id=quote.event_id,
         category=quote.category,
+        fee_rate=quote.fee_rate,
         close_time=quote.close_time,
         title=quote.title,
     )
@@ -191,6 +193,7 @@ class PaperExecutor:
         event_id: str | None = None,
         category: str | None = None,
         latency_ms: int = 0,
+        fee_rate: Decimal | None = None,
     ) -> OrderResult:
         """Fill an IOC limit order against a perturbed copy of the book."""
         now = self.clock.now()
@@ -249,7 +252,7 @@ class PaperExecutor:
 
         avg = notional / D(filled)
         fee = self.fees.taker_fee(
-            venue, filled, avg, series=event_id, category=category
+            venue, filled, avg, series=event_id, category=category, fee_rate=fee_rate
         ).amount
         reference = expected_price if expected_price is not None else avg
         slippage = (avg - reference) * D(filled) * (1 if buy else -1)
@@ -316,6 +319,7 @@ class PaperExecutor:
             event_id=state.event_id,
             category=state.category,
             latency_ms=latency_ms,
+            fee_rate=state.fee_rate,
         )
 
     async def execute(
