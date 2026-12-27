@@ -379,7 +379,7 @@ class PortfolioAccounting:
         position_id: str,
         results: dict[str, str],
     ) -> Decimal:
-        """Close a position with venue results {'a': 'YES'|'NO', 'b': ...}."""
+        """Close a position with venue results {'a': 'YES'|'NO'|'0.61', 'b': ...}."""
         state = self.load_state(position_id)
         if state is None:
             raise ValueError(f"Position {position_id} has no legs")
@@ -389,8 +389,12 @@ class PortfolioAccounting:
             for leg in (state.a, state.b):
                 if leg.qty <= 0:
                     continue
-                won = results[leg.leg] == leg.side.value
-                payout = D(leg.qty) * self.payout if won else D(0)
+                outcome = results[leg.leg]
+                yes_share = {"YES": D(1), "NO": D(0)}.get(outcome)
+                if yes_share is None:
+                    yes_share = D(outcome)  # fair-price settlement, e.g. '0.61'
+                share = yes_share if leg.side.value == "YES" else D(1) - yes_share
+                payout = D(leg.qty) * self.payout * share
                 pnl = payout - leg.cost
                 total += pnl
                 if payout > 0:

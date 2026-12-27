@@ -345,3 +345,21 @@ async def test_kalshi_batch_prefetch_one_request_per_100():
     await conn.get_order_books(ms[0])
     assert calls[-1] == "/markets/KX-0/orderbook"
     await conn.close()
+
+
+async def test_kalshi_fair_price_result():
+    conn = KalshiConnector(KalshiConnCfg())
+    rows = {
+        "dnp": {"status": "finalized", "result": "scalar", "settlement_value_dollars": "0.6100"},
+        "won": {"status": "finalized", "result": "yes"},
+        "open": {"status": "active", "result": ""},
+    }
+
+    async def fake(path, params=None):
+        return {"market": rows[path.rsplit("/", 1)[1]]}
+
+    conn.http.get_json = fake
+    assert await conn.get_market_result("dnp") == "0.6100"
+    assert await conn.get_market_result("won") == "YES"
+    assert await conn.get_market_result("open") is None
+    await conn.close()

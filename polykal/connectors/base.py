@@ -26,7 +26,8 @@ class MarketDataConnector(ABC):
         raise NotImplementedError
 
     async def get_market_result(self, market_id: str) -> str | None:
-        """Settled outcome 'YES'/'NO', or None while unresolved."""
+        """Settled outcome 'YES'/'NO', a YES payout per $1 such as '0.61'
+        (Kalshi fair-price settlement), or None while unresolved."""
         return None
 
     async def close(self) -> None:

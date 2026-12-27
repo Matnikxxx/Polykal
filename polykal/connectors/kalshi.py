@@ -359,13 +359,17 @@ class KalshiConnector(MarketDataConnector):
         return (await self.get_order_books(market))[side]
 
     async def get_market_result(self, market_id: str) -> str | None:
-        """Settled outcome 'YES'/'NO', or None while unresolved."""
+        """Settled outcome 'YES'/'NO', a YES payout such as '0.61', or None."""
         data = await self.http.get_json(f"/markets/{market_id}")
         raw = data.get("market", data) if isinstance(data, dict) else {}
         status = str(raw.get("status") or "").lower()
         result = str(raw.get("result") or "").lower()
         if status in {"settled", "finalized", "determined"} and result in {"yes", "no"}:
             return result.upper()
+        # Player did not play / game cancelled: YES is paid a fixed fair price.
+        value = raw.get("settlement_value_dollars")
+        if status in {"settled", "finalized"} and result == "scalar" and value is not None:
+            return str(D(value))
         return None
 
     async def close(self) -> None:
