@@ -155,3 +155,18 @@ async def test_mark_updates_only_held_legs_and_sees_new_positions(tmp_path, cloc
     assert marked[leg["leg"]] == "0.33"  # the cache was refreshed by the new position
     acct.mark(Venue.KALSHI, "NOT-HELD", Side.YES, Decimal("0.40"))
     assert len(repo.db.query_all("SELECT * FROM position_legs WHERE mark_price IS NOT NULL")) == 1
+
+
+async def test_fair_price_settlement_pays_the_kalshi_value(tmp_path, clock):
+    # Kalshi pays YES a fixed value (player did not play); NO gets the rest.
+    settings, repo, executor, acct = _env(tmp_path, clock)
+    opp, books = make_opportunity(settings, clock)
+    trade = await executor.execute(opp, 10, books)
+    position_id = acct.record(opp, trade)
+    pnl = acct.settle(position_id, {"a": "0.61", "b": "0.61"})  # YES 6.10 + NO 3.90
+    assert pnl == Decimal("10") - trade.cash_out
+    m = _metrics(repo)
+    assert m["open_positions"] == 0 and m["ledger_consistent"]
+    assert m["cash"] == Decimal("1000") - trade.cash_out + Decimal("10")
+
+
