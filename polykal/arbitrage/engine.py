@@ -120,6 +120,7 @@ class ArbitrageEngine:
             price,
             series=market.event_id,
             category=market.category,
+            fee_rate=market.fee_rate,
         )
 
     def _size(
@@ -248,6 +249,7 @@ class ArbitrageEngine:
             title=market.title,
             event_id=market.event_id,
             category=market.category,
+            fee_rate=market.fee_rate,
         )
 
     def _build(

@@ -221,3 +221,20 @@ def test_no_new_updown_trade_near_the_window_close(tmp_path, clock):
     p = market(Venue.POLYMARKET, "P", "t", close=NOW + timedelta(minutes=4))
     plain = {o.direction: o for o in engine.evaluate(_match(), k, p, books)}["A"]
     assert plain.status is OppStatus.EXECUTABLE
+
+
+def test_polymarket_market_fee_rate_is_used(tmp_path):
+    from polykal.config.settings import PolyConnCfg
+    from polykal.connectors.polymarket import PolymarketConnector
+
+    fees = FeeCalculator(make_settings(tmp_path).fees)
+    # Polymarket docs table: 100 shares at 0.30, sports rate 0.05 -> $1.05.
+    est = fees.taker_fee(Venue.POLYMARKET, 100, Decimal("0.30"), fee_rate=Decimal("0.05"))
+    assert est.amount == Decimal("1.05000") and est.reliable
+    conn = PolymarketConnector(PolyConnCfg())
+    base = {"conditionId": "0xa", "question": "Q?", "outcomes": '["Yes","No"]',
+            "clobTokenIds": '["1","2"]', "endDate": "2026-12-30T00:00:00Z"}
+    rate = lambda extra: conn._normalise_market({**base, **extra}).fee_rate
+    assert rate({"feesEnabled": True, "feeSchedule": {"exponent": 1, "rate": 0.01}}) == Decimal("0.01")
+    assert rate({"feesEnabled": False}) == 0
+    assert rate({}) is None  # unknown: configured taker_rate applies

@@ -671,6 +671,9 @@ class MarketMatcher:
                     (reasons if ok else hard).append(src)
 
         review_sports = {x.upper() for x in self.sports.review_sports}
+        excluded = {x.upper() for x in self.sports.exclude_sports}
+        if kg.sport.upper() in excluded or pg.sport.upper() in excluded:
+            hard.append("Sport is listed in sports.exclude_sports")
         if hard:
             status, confidence = MatchStatus.REJECTED, D(0)
             reasons = hard

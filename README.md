@@ -187,7 +187,11 @@ cricket and esports.
   touchdowns.
 - **Game lines:** moneyline, spread, total and team total, plus first-half and
   first/second/third-quarter spreads and totals. A period market pairs only with the
-  same period. College teams listed by nickname use the names in the title. "St." at the
+  same period. College teams listed by nickname use the names in the title. Reserve,
+  youth and women's sides ("Sporting CP B", "U21", "Arsenal Women") never pair with the
+  senior side. When one name fits both teams of a game (Espanyol vs Barcelona), the
+  same-named team is used. Leagues in `sports.exclude_sports` (default `[KXESOCCER]`,
+  FIFA video-game soccer) are never traded. "St." at the
   end of a name means State; "Iowa" never pairs with "Iowa State".
 - **Not matched yet:** corners, period moneylines, second half / fourth quarter and other
   game markets. They are
@@ -245,11 +249,11 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
   is flagged as suspicious and not traded. Seen live: Polymarket priced a Czech league
   draw at 99% while Kalshi priced it at 23%. Gaps like that mean the venues disagree on
   the rules or on what happened (e.g. a moved or already-played game), not free money.
-- **Fees are off by default** (`fees.kalshi.taker_rate: "0.00"`,
-  `fees.polymarket.unverified_upper_bound_rate: "0.00"`), at the owner's request. Real
-  Kalshi taker fees are `0.07 × C × P × (1 − P)` (about 1.75¢ per contract at 50¢), so
-  paper profit overstates what live trading would earn. Restore `taker_rate: "0.07"` for
-  realistic numbers.
+- **Real taker fees are on.** Kalshi: `0.07 × C × P × (1 − P)`, rounded up to the cent
+  (`fees.kalshi.taker_rate`). Polymarket: `C × rate × P × (1 − P)` with the rate each
+  market publishes in its `feeSchedule` (sports 0.05, many other categories 0.01,
+  geopolitics 0), rounded to 5 decimals; `fees.polymarket.taker_rate` (0.05) applies only
+  when a market publishes none. Maker rebates are not counted.
 - **Auto-approving review pairs trades look-alikes.** `auto_approve_review: true` trades
   pairs the matcher was not sure about. Set it to `false` to trade only certain matches.
   Opportunities with a net edge above `max_net_edge_pct` (15%) are still rejected as

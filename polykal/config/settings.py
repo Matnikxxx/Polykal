@@ -211,6 +211,8 @@ class SportsCfg(_M):
     # Off: when a player sits out, Kalshi pays a fair price but Polymarket
     # resolves No/Under, and those pairs lost money in paper sessions.
     player_props: bool = False
+    # Never traded (Kalshi league base or Polymarket league prefix).
+    exclude_sports: list[str] = Field(default_factory=list)
 
 
 class Settings(_M):
