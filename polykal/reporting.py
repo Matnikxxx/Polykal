@@ -164,11 +164,66 @@ def collect(cx: sqlite3.Connection) -> dict[str, Any]:
     data["events"] = _rows(cx, """
         SELECT created_at, level, component, message
         FROM system_events ORDER BY id DESC LIMIT 300""")
+    data["fills"], data["fill_summary"] = _fill_report(cx)
     data["equity"] = _rows(cx, """
         SELECT created_at, cash, invested, market_value, equity, realized_pnl,
                unrealized_pnl, drawdown
         FROM equity_snapshots ORDER BY id DESC LIMIT 2000""")
     return data
+
+
+_LIMIT_NAMES = {
+    "trade_capital": "$ cap per trade",
+    "opportunity": "order book depth",
+    "cash": "cash",
+    "total_exposure": "total exposure limit",
+    "platform_kalshi": "per-site limit",
+    "platform_polymarket": "per-site limit",
+    "max_position_contracts": "contract limit",
+}
+
+
+def _fill_report(cx: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Per trade: what capped its size and whether it filled in full."""
+    rows = _rows(cx, """
+        SELECT t.created_at, t.trade_id, t.status, t.hedged_qty, t.cash_out,
+               (SELECT metrics_json FROM risk_decisions r
+                 WHERE r.opportunity_id = t.opportunity_id AND r.approved = 1
+                 ORDER BY r.id DESC LIMIT 1) AS metrics_json
+        FROM trades t ORDER BY t.created_at DESC LIMIT 1000""")
+    fills = []
+    for r in rows:
+        try:
+            m = json.loads(r.pop("metrics_json") or "{}")
+        except ValueError:
+            m = {}
+        limits = m.get("quantity_limits") or {}
+        approved = int(m.get("approved_qty") or 0)
+        limit = min(limits, key=lambda k: limits[k]) if limits else None
+        hedged = int(float(r.get("hedged_qty") or 0))
+        fills.append({
+            **r,
+            "approved_qty": approved,
+            "depth_qty": limits.get("opportunity"),
+            "size_limited_by": _LIMIT_NAMES.get(limit, limit or "unknown"),
+            "filled_in_full": "yes" if approved and hedged >= approved else "no",
+        })
+    if not fills:
+        return fills, []
+    n = len(fills)
+    by_limit: dict[str, int] = {}
+    for f in fills:
+        by_limit[f["size_limited_by"]] = by_limit.get(f["size_limited_by"], 0) + 1
+    cash = [float(f["cash_out"] or 0) for f in fills if f["status"] == "hedged"]
+    summary = [
+        {"measure": "Trades", "value": n},
+        {"measure": "Filled in full", "value": f"{sum(f['filled_in_full'] == 'yes' for f in fills) / n:.0%}"},
+        {"measure": "Average cost per hedged trade", "value": _money(sum(cash) / len(cash)) if cash else "n/a"},
+    ] + [
+        {"measure": f"Size limited by {name}", "value": f"{count / n:.0%} ({count})"}
+        for name, count in sorted(by_limit.items(), key=lambda kv: -kv[1])
+    ]
+    return fills, summary
 
 
 def review_queue(matches: list[dict[str, Any]]) -> dict[str, Any]:
@@ -260,7 +315,7 @@ def build_report(
 
     for name in (
         "sessions", "scans", "opportunities", "matches", "positions", "legs",
-        "recovery", "trades", "orders", "risk", "events", "equity",
+        "recovery", "trades", "orders", "risk", "events", "equity", "fills",
     ):
         write_csv(out_dir / f"{name}.csv", data[name])
     (out_dir / "review_queue.yaml").write_text(
@@ -275,6 +330,7 @@ def build_report(
         "last_scan": {k: v for k, v in last_scan.items() if k != "discovery_json"},
         "last_successful_scan": kv.get("last_successful_scan"),
         "metrics": _jsonable(m),
+        "trade_size": data["fill_summary"],
         "paper_only": True,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
@@ -354,6 +410,9 @@ def build_report(
          f"<h2>Unhedged / partially hedged</h2>{table(data['unhedged'], 'No unhedged exposure.')}"
          f"<h2>Recovery actions</h2>{table(data['recovery'], 'No recovery actions.')}"),
         ("trades", "Trades &amp; orders",
+         f"<h2>Trade size</h2><p>What capped each trade's size, and whether it filled in full.</p>"
+         f"{table(data['fill_summary'], 'No paper trades executed.')}"
+         f"{table(data['fills'][:300], '')}"
          f"<h2>Trade history</h2>{table(data['trades'], 'No paper trades executed.')}"
          f"<h2>Orders</h2>{table(data['orders'], 'No paper orders.')}"),
         ("risk", "Risk",
@@ -457,6 +516,10 @@ def step_summary_markdown(summary: dict[str, Any]) -> str:
         "failed_executions", "unhedged_positions", "max_drawdown",
     ):
         lines.append(f"| {key} | {m.get(key)} |")
+    if summary.get("trade_size"):
+        lines += ["", "**Trade size** (what capped each trade, all time)", "",
+                  "| Measure | Value |", "|---|---|"]
+        lines += [f"| {r['measure']} | {r['value']} |" for r in summary["trade_size"]]
     lines.append("")
     lines.append("Download the `polykal-report-<run id>` artifact and open `index.html` for the dashboard.")
     return "\n".join(lines) + "\n"
