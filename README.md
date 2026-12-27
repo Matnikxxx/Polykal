@@ -177,11 +177,11 @@ cricket and esports.
   "Name: N+ points" is the same as Polymarket "Name: Points O/U N−0.5" Over. A prop pairs
   only with the same player (accents, punctuation and Jr/Sr/II/III ignored), the same
   stat, the same line and the same game. Polymarket yes/no touchdown and goal-scorer
-  markets take their line from the market type (anytime = 0.5, 2+ = 1.5). On both venues
-  a player who does not play is NOT the same: Polymarket resolves No / Under, Kalshi
+  markets take their line from the market type (anytime = 0.5, 2+ = 1.5). A
+  player who does not play is handled differently: Polymarket resolves No / Under, Kalshi
   pays YES a fixed "fair price" (its last traded price) and NO the rest. Such a pair can
-  lose money. The bot settles Kalshi fair-price results at that value. Check the exact scope before relying
-  on touchdown props: Polymarket's rules leave out defensive and special-teams
+  lose money. The bot settles Kalshi fair-price results at that value.
+  Check the exact scope before relying on touchdown props: Polymarket's rules leave out defensive and special-teams
   touchdowns.
 - **Game lines:** moneyline, spread, total and team total, plus first-half and
   first/second/third-quarter spreads and totals. A period market pairs only with the
