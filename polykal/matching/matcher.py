@@ -823,7 +823,7 @@ class MarketMatcher:
             if parsed_events[ev][1] == "moneyline" and len(found) == 1 and usage[found[0]] == 1:
                 game_poly[game_of[ev]] = found[0]
         p_props: dict[str, dict[tuple, list]] = {}
-        for m in polymarket_markets:
+        for m in polymarket_markets if self.sports.player_props else ():
             if (g := polymarket_prop(m)) is not None:
                 key = f"{g.sport}|{'|'.join(sorted(g.teams))}|{m.game_start or g.game_date}"
                 p_props.setdefault(key, {}).setdefault((g.kind, g.line), []).append((m, g))

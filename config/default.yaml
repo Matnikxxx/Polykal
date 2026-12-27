@@ -26,10 +26,10 @@ capital:
   reporting_currency: USD
 
 risk:
-  max_risk_per_trade_pct: "0.02"     # capital per opportunity as a fraction of capital
+  max_risk_per_trade_pct: "0.05"     # capital per opportunity as a fraction of capital
   max_capital_per_opportunity: "50.00"  # absolute cap per opportunity (the lower cap wins)
   max_position_contracts: 500        # contracts per position
-  max_concurrent_positions: 50       # simultaneous open arbitrage positions
+  max_concurrent_positions: 100      # simultaneous open arbitrage positions
   max_total_exposure_pct: "0.90"     # invested capital / capital
   max_platform_exposure_pct: "0.60"  # invested capital on one venue / capital
   max_unhedged_exposure_pct: "0.02"  # cost of unhedged contracts / capital; new trades stop above it
@@ -143,3 +143,4 @@ sports:
   # e.g. [KXNFL, nfl] (Kalshi league base or Polymarket league prefix).
   review_sports: []
   trust_official_results: true       # league result decides both venues; source URLs may differ
+  player_props: false                # off: a player who sits out settles differently on each venue

@@ -171,7 +171,9 @@ cricket and esports.
   `sports.review_sports` (e.g. `[KXNFL, nfl]`) to send them to review instead. Two
   candidate games between the same participants around the same date (doubleheaders)
   always go to review.
-- **Player props** (NBA, WNBA, NFL, college, soccer and other leagues both venues list):
+- **Player props** are OFF by default (`sports.player_props: false`): in paper sessions
+  props won when the player played but every pair lost when the player sat out, and
+  overall they lost money. When on (NBA, WNBA, NFL, college, soccer and other leagues both venues list):
   points, rebounds, assists, threes, steals, blocks, passing / receiving / rushing
   yards, receptions, passing touchdowns, anytime and 2+ touchdowns, and goals. Kalshi
   "Name: N+ points" is the same as Polymarket "Name: Points O/U N−0.5" Over. A prop pairs

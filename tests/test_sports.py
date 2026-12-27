@@ -302,7 +302,9 @@ def test_player_props_pair_on_player_stat_and_line(tmp_path):
         p_prop("reb-other", "rebounds", "Alpha Jonas: Rebounds O/U 9.5", "9.5"),  # other player
         p_prop("ast", "assists", "Alpha Jones: Assists O/U 24.5", "24.5"),       # other stat
     ]
-    decisions = _matcher(tmp_path).match_all(kalshi, poly)
+    off = _matcher(tmp_path).match_all(kalshi, poly)  # props are off by default
+    assert not any(d.status is MatchStatus.APPROVED and "PTS" in d.kalshi_market_id for d in off)
+    decisions = _matcher(tmp_path, player_props=True).match_all(kalshi, poly)
     props = {(d.kalshi_market_id, d.polymarket_market_id, d.polarity)
              for d in decisions
              if d.status is MatchStatus.APPROVED and ("PTS" in d.kalshi_market_id
