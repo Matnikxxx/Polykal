@@ -17,6 +17,7 @@ from .connectors.base import MarketDataConnector
 from .connectors.kalshi import KalshiConnector
 from .connectors.polymarket import PolymarketConnector
 from .core.clock import Clock, SystemClock, parse_ts
+from .core.errors import ConnectorError
 from .core.guard import PAPER_BANNER, assert_paper_only
 from .core.logging_setup import log_event
 from .core.models import MatchStatus, NormalizedMarket, OrderBook, Side, Venue
@@ -137,6 +138,11 @@ class Scanner:
             async with self.book_semaphore:
                 book = await connector.get_order_book(market, side)
         except Exception as exc:
+            if isinstance(exc, ConnectorError) and exc.status == 404:
+                # The market's book is gone (closed, awaiting settlement): not a
+                # venue outage, so it must not trip the venue-failure gate.
+                log.debug("No order book for %s %s %s", venue.value, market_id, side.value)
+                return None
             self.health.failure(component, str(exc))
             log_event(
                 log, logging.WARNING,

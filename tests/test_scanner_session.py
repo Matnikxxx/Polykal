@@ -375,3 +375,19 @@ async def test_no_trade_while_a_venue_book_read_is_failing(tmp_path, clock):
     scanner.health.failure("kalshi_books", "HTTP 503")
     scanner.health.success("kalshi_books")  # a later read worked
     assert scanner._entry_blocked(opp) is None
+
+
+async def test_missing_book_of_a_closed_market_does_not_block_trading(tmp_path, clock):
+    # A held market that closed has no book (HTTP 404): not a venue outage.
+    from polykal.core.errors import ConnectorError
+    from tests.conftest import make_opportunity
+    connectors = _connectors()
+    scanner = _scanner(tmp_path, clock, connectors)
+
+    async def gone(market, side):
+        raise ConnectorError("polymarket-clob", "No orderbook exists", status=404)
+
+    connectors[1].get_order_book = gone
+    assert await scanner.fetch_book(Venue.POLYMARKET, "P", Side.YES, "tok") is None
+    opp, _ = make_opportunity(scanner.settings, clock)
+    assert scanner._entry_blocked(opp) is None
