@@ -215,6 +215,11 @@ class SportsCfg(_M):
     exclude_sports: list[str] = Field(default_factory=list)
 
 
+class MakerCfg(_M):
+    enabled: bool = False   # paper resting bids on Polymarket, hedged on Kalshi
+    max_orders: int = 50
+
+
 class Settings(_M):
     mode: Literal["paper"] = "paper"
     runtime: RuntimeCfg = RuntimeCfg()
@@ -229,6 +234,7 @@ class Settings(_M):
     sports: SportsCfg = SportsCfg()
     connectors: ConnectorsCfg = ConnectorsCfg()
     universe: UniverseCfg = UniverseCfg()
+    maker: MakerCfg = MakerCfg()
 
 
 _ENV_OVERRIDES = {
