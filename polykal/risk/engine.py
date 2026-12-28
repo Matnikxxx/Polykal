@@ -55,17 +55,18 @@ class RiskEngine:
         )
         return D(row["equity"]) if row else fallback
 
-    def evaluate(self, opportunity: Opportunity) -> RiskDecision:
+    def evaluate(self, opportunity: Opportunity, reserved: Decimal = D(0)) -> RiskDecision:
+        """reserved: cash held by resting paper bids; not available to spend."""
         risk = self.settings.risk
         account = self._account()
         equity: Decimal = account["equity"]
-        cash: Decimal = account["cash"]
+        cash: Decimal = account["cash"] - reserved
         initial: Decimal = account["initial_capital"] or self.settings.capital.starting_capital
         # Limits shrink with losses but never grow beyond starting capital.
         base = min(equity, initial) if equity > 0 else D(0)
 
         positions = self.repository.active_positions()
-        exposure: Decimal = account["invested"]
+        exposure: Decimal = account["invested"] + reserved
         platform_exposure = {
             venue: D(stats.get("exposure", 0))
             for venue, stats in account["platforms"].items()

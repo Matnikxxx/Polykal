@@ -7,6 +7,7 @@ Fills between two snapshots are missed, and rebates are ignored.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 from collections import Counter
@@ -21,6 +22,7 @@ from polykal.core.models import (
     BookLevel, MatchDecision, NormalizedMarket, Opportunity, OrderBook, Side, Venue,
 )
 from polykal.core.money import D
+from polykal.orderbooks.book import validate_book
 
 TICK = D("0.01")
 
@@ -51,36 +53,47 @@ class MakerDesk:
         self.clock = clock
         self.orders: dict[str, RestingOrder] = {}
         self.counts: Counter = Counter()
+        # Held from a fill until its trade is recorded, and while placing a bid:
+        # pairs run concurrently and must not spend the same cash twice.
+        self.lock = asyncio.Lock()
 
     def reserved(self) -> Decimal:
         return sum((o.capital for o in self.orders.values()), D(0))
+
+    def cancel_except(self, match_ids: set[str]) -> None:
+        """Cancel bids on pairs no longer scanned (closed, dropped or truncated)."""
+        for mid in [m for m in self.orders if m not in match_ids]:
+            self.cancel(mid)
 
     def cancel(self, match_id: str) -> None:
         if self.orders.pop(match_id, None) is not None:
             self.counts["cancelled"] += 1
 
     def fill(self, match_id: str, poly_book: OrderBook | None) -> int:
-        """Contracts the market traded through since the order was placed."""
+        """Contracts the market traded through since the order was placed
+        (the order stays until take() or cancel())."""
         order = self.orders.get(match_id)
         if order is None or poly_book is None or poly_book.fetched_at <= order.posted_at:
             return 0
+        if validate_book(poly_book, self.clock.now(), self.settings.risk.max_book_age_seconds):
+            return 0  # crossed, stale or broken snapshot: no evidence of a trade
         through = sum((lvl.size for lvl in poly_book.asks if lvl.price <= order.price), D(0))
         qty = min(order.qty, int(through * self.arbitrage.available_fraction))
-        if qty <= 0:
-            return 0
-        del self.orders[match_id]
+        return max(0, qty)
+
+    def take(self, match_id: str) -> RestingOrder:
+        """Remove a filled order."""
         self.counts["filled"] += 1
-        return qty
+        return self.orders.pop(match_id)
 
     def _price(self, decision, kalshi_m, poly_m, books, direction, price, size, qualified):
         _, side = poly_leg(direction, decision.polarity)
         real = books.get((Venue.POLYMARKET, side))
         if real is None:
             return None
-        synthetic = real.model_copy(update={
+        synthetic = real.model_copy(update={  # keeps fetched_at: a stale book stays stale
             "asks": [BookLevel(price=price, size=D(size))],
             "bids": [b for b in real.bids if b.price < price],
-            "fetched_at": self.clock.now(),
         })
         free = poly_m.model_copy(update={"fee_rate": D(0)})
         opp = next((
@@ -89,7 +102,10 @@ class MakerDesk:
             if o.direction == direction and (o.qualified or not qualified)
         ), None)
         if opp is not None:
-            opp = opp.model_copy(update={"label": "MAKER " + opp.label})
+            # Fee 0 only for buying at rest; selling it back (recovery) is a taker order.
+            name = poly_leg(direction, decision.polarity)[0]
+            leg = getattr(opp, f"leg_{name}").model_copy(update={"fee_rate": poly_m.fee_rate})
+            opp = opp.model_copy(update={"label": "MAKER " + opp.label, f"leg_{name}": leg})
         return opp
 
     def candidate(

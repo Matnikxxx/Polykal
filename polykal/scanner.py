@@ -417,6 +417,8 @@ class Scanner:
                 complete = False
             pairs = pairs[:limit]
             counts["approved"] = len(pairs)
+            if self.maker is not None:
+                self.maker.cancel_except({d.match_id for d, _, _ in pairs})
             pairs = self._due_pairs(pairs)
             counts["priced"] = len(pairs)
             self._check_stop()
@@ -660,7 +662,9 @@ class Scanner:
                 self.repository.save_opportunity(live, scan_id)
             opportunity = live
 
-            decision_risk = self.risk.evaluate(opportunity)
+            decision_risk = self.risk.evaluate(
+                opportunity, reserved=self.maker.reserved() if self.maker else Decimal(0)
+            )
             if not decision_risk.approved:
                 counts["rejected"] += 1
                 continue
@@ -722,43 +726,60 @@ class Scanner:
     ) -> None:
         """Fill, re-price or cancel this pair's resting Polymarket bid."""
         desk, mid = self.maker, decision.match_id
-        order = desk.orders.get(mid)
-        if order is not None:
-            qty = desk.fill(mid, books.get((Venue.POLYMARKET, order.poly_side)))
-            if qty:
-                opp = desk.fill_opportunity(order, qty)
-                opp.scan_id = scan_id
-                self.repository.save_opportunity(opp, scan_id)
-                leg, _ = poly_leg(order.direction, decision.polarity)
-                log_event(
-                    log, logging.INFO,
-                    f"Maker bid filled {opp.label}: qty={qty} price={order.price}",
-                    component="maker", opportunity_id=opp.opportunity_id, match_id=mid,
-                )
-                try:
-                    await self._run_trade(opp, qty, books, maker_leg=leg)
-                except DuplicateExecution as exc:
-                    log.warning("%s", exc)
+        async with desk.lock:  # pairs run concurrently: one cash decision at a time
+            order = desk.orders.get(mid)
+            if order is not None:
+                qty = desk.fill(mid, books.get((Venue.POLYMARKET, order.poly_side)))
+                if qty:
+                    await self._maker_fill(scan_id, decision, books, counts, order, qty)
                     return
-                counts["executed"] += 1
-                counts["maker_filled"] = counts.get("maker_filled", 0) + 1
+            cand = None if taker_live else desk.candidate(decision, kalshi_market, poly_market, books)
+            if cand is None or self._entry_blocked(cand):  # a live taker arb is bought instead
+                desk.cancel(mid)
                 return
-        cand = None if taker_live else desk.candidate(decision, kalshi_market, poly_market, books)
-        if cand is None or self._entry_blocked(cand):  # a live taker arb is bought instead
-            desk.cancel(mid)
+            cash = self.portfolio.valuation()["cash"]
+            name = poly_leg(cand.direction, decision.polarity)[0]
+            if order is not None and order.direction == cand.direction and order.price == (
+                getattr(cand, f"leg_{name}").vwap
+            ):
+                # Same bid still good: keep its place in the queue if cash still covers it.
+                desk.rest(mid, order.opportunity, order.qty, cash - desk.reserved())
+                return
+            cand.scan_id = scan_id
+            risk = self.risk.evaluate(cand, reserved=desk.reserved() - (order.capital if order else 0))
+            if not risk.approved:
+                desk.cancel(mid)
+                return
+            if desk.rest(mid, cand, risk.approved_qty, cash - desk.reserved()):
+                counts["maker_resting"] = counts.get("maker_resting", 0) + 1
+
+    async def _maker_fill(self, scan_id, decision, books, counts, order, qty) -> None:
+        """Book a traded-through bid, capped by what cash and limits allow now."""
+        desk = self.maker
+        desk.take(decision.match_id)
+        opp = desk.fill_opportunity(order, qty)
+        allowed = self.risk.evaluate(opp, reserved=desk.reserved())
+        qty = min(qty, allowed.approved_qty) if allowed.approved else 0
+        if qty <= 0:  # a live bot would have pulled the bid: count it cancelled
+            desk.counts["filled"] -= 1
+            desk.counts["cancelled"] += 1
             return
-        if order is not None and order.direction == cand.direction and order.price == (
-            cand.leg_a if poly_leg(cand.direction, decision.polarity)[0] == "a" else cand.leg_b
-        ).vwap:
-            return  # same bid still good: keep it (and its place in the queue)
-        cand.scan_id = scan_id
-        risk = self.risk.evaluate(cand)
-        if not risk.approved:
-            desk.cancel(mid)
+        opp = desk.fill_opportunity(order, qty)
+        opp.scan_id = scan_id
+        self.repository.save_opportunity(opp, scan_id)
+        leg, _ = poly_leg(order.direction, decision.polarity)
+        log_event(
+            log, logging.INFO,
+            f"Maker bid filled {opp.label}: qty={qty} price={order.price}",
+            component="maker", opportunity_id=opp.opportunity_id, match_id=decision.match_id,
+        )
+        try:
+            await self._run_trade(opp, qty, books, maker_leg=leg)
+        except DuplicateExecution as exc:
+            log.warning("%s", exc)
             return
-        cash = self.portfolio.valuation()["cash"]
-        if desk.rest(mid, cand, risk.approved_qty, cash - desk.reserved()):
-            counts["maker_resting"] = counts.get("maker_resting", 0) + 1
+        counts["executed"] += 1
+        counts["maker_filled"] = counts.get("maker_filled", 0) + 1
 
     def _entry_blocked(self, opportunity) -> str | None:
         """Cheap reasons not to trade, checked before the live re-check."""
