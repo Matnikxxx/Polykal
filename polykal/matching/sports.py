@@ -308,11 +308,47 @@ class GameInfo:
                 f"YES={self.yes}{' 3-way' if self.has_draw else ''}")
 
 
+# Same team, spelled differently on the two venues (lowercase words, punctuation as
+# spaces). Each entry was checked by hand against a live game; keep them exact names,
+# never one word that could fit another team ("boston" fits BU and Boston College).
+_ALIASES = {
+    # US college
+    "nc st": "north carolina state", "uc san diego": "california san diego",
+    "university at albany": "albany", "umass lowell": "massachusetts lowell",
+    "ut rio grande valley": "texas rio grande valley", "miami fl": "miami",
+    "cal state bakersfield": "bakersfield", "cal state northridge": "csun",
+    "queens university": "queens", "tennessee martin": "ut martin",
+    "detroit mercy": "detroit", "boston university": "boston terriers",
+    "bowie st": "bowie state", "park university gilbert": "park gilbert",
+    "virginia lynchburg": "vu of lynchburg", "nicholls st": "nicholls",
+    "hawai i": "hawaii",
+    # soccer
+    "al": "el", "al ahly egy": "el ahly", "montakhab suez petrojet": "petrojet",
+    "abo qair semads": "abo qir semad", "sport lisboa e benfica": "sl benfica",
+    "vicente barcelos": "gil vicente", "munchen": "munich",
+    "celta de vigo": "celta vigo", "deportivo de la coruna": "deportivo coruna",
+    "deportivo a coruna": "deportivo coruna", "h petah tikva": "hapoel petah tikva",
+    # basketball and hockey
+    "ehc red bull munich": "red bull munich", "fischtown pinguins": "bremerhaven",
+    "hc sparta praha": "sparta prague", "hc energie karlovy vary": "karlovy vary",
+    "tbb trier": "gladiators trier", "kk buducnost voli": "buducnost podgorica",
+    "kalpa kuopio": "kalpa", "chalon sur saone": "elan chalon", "cb murcia": "ucam murcia",
+    "forca lleida ce": "ilerna lleida", "basquet coruna": "cb coruna",
+    "cb breogan lugo": "cb breogan", "new zealandbreakers": "new zealand breakers",
+    "south east melbourne phoenix": "se melbourne phoenix", "obera tc": "obera tenis club",
+    "instituto cordoba": "ia central cordoba",
+}
+_ALIAS_RE = re.compile(r"\b(" + "|".join(sorted(map(re.escape, _ALIASES), key=len, reverse=True)) + r")\b")
+
+
 @lru_cache(maxsize=200_000)
 def name_tokens(name: str) -> tuple[str, ...]:
     text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     text = text.casefold().replace("&", " ").replace("st.", "st")
-    tokens = re.sub(r"[^a-z0-9]+", " ", text).split()
+    text = " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    text = _ALIAS_RE.sub(lambda m: _ALIASES[m.group(1)], text)  # munchen -> munich first
+    text = _ALIAS_RE.sub(lambda m: _ALIASES[m.group(1)], text)
+    tokens = text.split()
     if len(tokens) > 1 and tokens[-1] == "st":  # "Fresno St." = Fresno State ("St. John's" = Saint)
         tokens[-1] = "state"
     kept = tuple(t for t in tokens if t not in _STOP)
@@ -327,8 +363,7 @@ def _prefix_cover(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
 def names_match(a: str, b: str, us_league: str | None = None) -> bool:
     """Same participant? 'Man City'~'Manchester City', 'Leeds'~'Leeds United FC'.
     US leagues also resolve city vs nickname ('Chicago' ~ 'Bulls') via tables.
-    shortcut: translated names ('Munich' vs 'München') do not match; add an
-    alias table if the diagnostic shows such games left unpaired."""
+    Translated or local names ('Munich' vs 'München') go through _ALIASES."""
     if us_league:
         ta, tb = team_by_label(a, us_league), team_by_label(b, us_league)
         if ta and tb:

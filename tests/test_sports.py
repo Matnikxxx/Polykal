@@ -341,3 +341,14 @@ def test_reserve_sides_and_derbies_pick_the_right_team():
     assert pick_team("RCD Espanyol de Barcelona", ("Espanyol", "Barcelona")) == "Espanyol"
     assert pick_team("Tōkyō Verdy", ("Tokyo V", "FC Tokyo")) == "Tokyo V"
     assert names_match("Machida Z", "FC Machida Zelvia") and names_match("FC Machida Zelvia", "Machida Z")
+
+
+def test_venue_spellings_of_the_same_team_match():
+    from polykal.matching.sports import names_match
+    for a, b in [("NC St.", "North Carolina State Wolfpack"), ("Bayern Munich", "FC Bayern München"),
+                 ("Al Ahly (EGY)", "El Ahly SC"), ("SL Benfica", "Sport Lisboa e Benfica"),
+                 ("University at Albany", "Albany Great Danes"), ("Red Bull Munich", "EHC Red Bull München"),
+                 ("Boston University", "Boston Terriers"), ("Hawai'i", "Hawaii Rainbow Warriors")]:
+        assert names_match(a, b), (a, b)
+    assert not names_match("Boston University", "Boston College Eagles")
+    assert not names_match("Real Madrid", "Real Betis")
