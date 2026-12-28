@@ -200,8 +200,11 @@ cricket and esports.
   end of a name means State; "Iowa" never pairs with "Iowa State".
 - **Not matched yet:** corners, period moneylines, second half / fourth quarter and other
   game markets. They are
-  downloaded but the two venues word them too differently to pair safely. Translated
-  team names (e.g. "Munich" vs "München") are not matched.
+  downloaded but the two venues word them too differently to pair safely.
+- **Name aliases:** teams the venues spell differently ("Bayern Munich" / "FC Bayern
+  München", "NC St." / "North Carolina State", "Al Ahly" / "El Ahly") are listed in
+  `_ALIASES` in `polykal/matching/sports.py`. Each entry was checked by hand; a team
+  missing from that list stays unpaired rather than risk a wrong pair.
 - Turn sports off with `universe.include_sports: false`.
 
 `collect_samples: true` runs `scripts/sample_markets.py` before the session. Its
