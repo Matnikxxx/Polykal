@@ -391,3 +391,32 @@ async def test_missing_book_of_a_closed_market_does_not_block_trading(tmp_path, 
     assert await scanner.fetch_book(Venue.POLYMARKET, "P", Side.YES, "tok") is None
     opp, _ = make_opportunity(scanner.settings, clock)
     assert scanner._entry_blocked(opp) is None
+
+
+async def test_maker_order_rests_then_fills_and_hedges(tmp_path, clock):
+    connectors = _connectors(kalshi_no=book(Venue.KALSHI, "K", Side.NO, [("0.47", 100)],
+                                            bids=[("0.45", 500)]))
+    first = book(Venue.POLYMARKET, "P", Side.YES, [("0.50", 100)], bids=[("0.30", 500)])
+    traded = book(Venue.POLYMARKET, "P", Side.YES, [("0.49", 50), ("0.50", 100)],
+                  bids=[("0.30", 500)], fetched_at=clock.now() + timedelta(seconds=10))
+    for c in connectors:
+        c.books[("P", Side.YES)] = [first, traded]
+    scanner = _scanner(tmp_path, clock, connectors, maker={"enabled": True})
+
+    one = await scanner.scan_once()  # no taker arb: a bid rests at 0.49
+    assert one["executed"] == 0 and one.get("maker_resting") == 1
+    (order,) = scanner.maker.orders.values()
+    assert order.price == Decimal("0.49") and order.poly_side is Side.YES
+
+    clock.advance(10)
+    two = await scanner.scan_once()  # an ask at 0.49: our bid traded
+    assert two["executed"] == 1 and two.get("maker_filled") == 1
+    trade = _q(scanner, "SELECT t.status, o.label FROM trades t JOIN opportunities o USING(opportunity_id)")
+    assert len(trade) == 1 and trade[0]["label"].startswith("MAKER ")
+    assert trade[0]["status"] == "hedged"
+    assert scanner.maker.orders == {}
+
+    report = build_report(tmp_path / "test.db", tmp_path / "rep")
+    assert "Waiting orders" in (tmp_path / "rep" / "index.html").read_text()
+    assert "Waiting orders" in step_summary_markdown(report)
+    assert report["maker"]["filled_trades"] == 1 and report["maker"]["orders"]["filled"] == 1

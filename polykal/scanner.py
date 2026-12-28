@@ -24,6 +24,7 @@ from .core.models import MatchStatus, NormalizedMarket, OrderBook, Side, Venue
 from .database.db import Database
 from .database.repository import Repository
 from .discovery.service import DiscoveryService
+from .execution.maker import MakerDesk, poly_leg
 from .execution.paper import DuplicateExecution, PaperExecutor
 from .execution.recovery import RecoveryManager
 from .matching.matcher import MarketMatcher
@@ -82,6 +83,7 @@ class Scanner:
         self.risk = RiskEngine(settings, self.repository, self.clock)
         self.executor = PaperExecutor(settings, self.clock, sleep=sleep)
         self.recovery = RecoveryManager(settings, self.executor)
+        self.maker = MakerDesk(settings, self.arbitrage, self.clock) if settings.maker.enabled else None
         self.portfolio = PortfolioAccounting(self.repository, settings, self.clock)
         self.health = HealthMonitor(self.clock)
         self.book_semaphore = asyncio.Semaphore(settings.runtime.max_concurrent_book_fetches)
@@ -448,6 +450,8 @@ class Scanner:
             self.repository.system_event("ERROR", "scanner", str(exc))
         finally:
             discovery_stats["health"] = self.health.snapshot()
+            if self.maker is not None:  # running totals for this session
+                discovery_stats["maker"] = {**self.maker.counts, "resting": len(self.maker.orders)}
             discovery_stats["seconds"] = round(time.monotonic() - started, 2)
             self.repository.finish_scan(
                 scan_id,
@@ -559,6 +563,7 @@ class Scanner:
                 edge is None or edge >= -cfg.cold_pair_margin
                 or self.portfolio.holds(k.venue, k.market_id)
                 or self.portfolio.holds(p.venue, p.market_id)
+                or (self.maker is not None and d.match_id in self.maker.orders)
                 or (zlib.crc32(d.match_id.encode()) + self._scan_no) % cfg.cold_pair_every_scans == 0
             ):
                 out.append((d, k, p))
@@ -572,7 +577,8 @@ class Scanner:
             for m in (kalshi_market, poly_market)
         )
         known = None not in sigs
-        if known and self._no_edge_books.get(decision.match_id) == sigs:
+        resting = self.maker is not None and decision.match_id in self.maker.orders
+        if known and not resting and self._no_edge_books.get(decision.match_id) == sigs:
             counts["unchanged"] = counts.get("unchanged", 0) + 1
             return
         books = await self._fetch_pair_books(kalshi_market, poly_market)
@@ -585,6 +591,13 @@ class Scanner:
             self._no_edge_books[decision.match_id] = sigs
         else:
             self._no_edge_books.pop(decision.match_id, None)
+
+        if self.maker is not None:
+            # Before the taker check: an ask at our bid means our bid traded.
+            taker_live = any(o.qualified for o in opportunities)
+            await self._maker_step(
+                scan_id, decision, kalshi_market, poly_market, books, counts, taker_live
+            )
 
         for opportunity in opportunities:
             opportunity.scan_id = scan_id
@@ -680,6 +693,72 @@ class Scanner:
                 raise
             self.portfolio.record(opportunity, trade, self.session_id)
             counts["executed"] += 1
+
+    async def _run_trade(self, opportunity, qty, books, maker_leg=None):
+        """Execute and record one paper trade; cancellation cannot cut it in half."""
+        tokens = {
+            (opportunity.leg_a.venue, opportunity.leg_a.market_id): opportunity.leg_a.token,
+            (opportunity.leg_b.venue, opportunity.leg_b.market_id): opportunity.leg_b.token,
+        }
+
+        async def provider(venue, market_id, side):
+            return await self.fetch_book(venue, market_id, side, tokens.get((venue, market_id)))
+
+        task = asyncio.ensure_future(self.executor.execute(
+            opportunity, qty, books, book_provider=provider, recovery=self.recovery,
+            maker_leg=maker_leg,
+        ))
+        try:
+            trade = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            trade = await task
+            self.portfolio.record(opportunity, trade, self.session_id)
+            raise
+        self.portfolio.record(opportunity, trade, self.session_id)
+        return trade
+
+    async def _maker_step(
+        self, scan_id, decision, kalshi_market, poly_market, books, counts, taker_live=False
+    ) -> None:
+        """Fill, re-price or cancel this pair's resting Polymarket bid."""
+        desk, mid = self.maker, decision.match_id
+        order = desk.orders.get(mid)
+        if order is not None:
+            qty = desk.fill(mid, books.get((Venue.POLYMARKET, order.poly_side)))
+            if qty:
+                opp = desk.fill_opportunity(order, qty)
+                opp.scan_id = scan_id
+                self.repository.save_opportunity(opp, scan_id)
+                leg, _ = poly_leg(order.direction, decision.polarity)
+                log_event(
+                    log, logging.INFO,
+                    f"Maker bid filled {opp.label}: qty={qty} price={order.price}",
+                    component="maker", opportunity_id=opp.opportunity_id, match_id=mid,
+                )
+                try:
+                    await self._run_trade(opp, qty, books, maker_leg=leg)
+                except DuplicateExecution as exc:
+                    log.warning("%s", exc)
+                    return
+                counts["executed"] += 1
+                counts["maker_filled"] = counts.get("maker_filled", 0) + 1
+                return
+        cand = None if taker_live else desk.candidate(decision, kalshi_market, poly_market, books)
+        if cand is None or self._entry_blocked(cand):  # a live taker arb is bought instead
+            desk.cancel(mid)
+            return
+        if order is not None and order.direction == cand.direction and order.price == (
+            cand.leg_a if poly_leg(cand.direction, decision.polarity)[0] == "a" else cand.leg_b
+        ).vwap:
+            return  # same bid still good: keep it (and its place in the queue)
+        cand.scan_id = scan_id
+        risk = self.risk.evaluate(cand)
+        if not risk.approved:
+            desk.cancel(mid)
+            return
+        cash = self.portfolio.valuation()["cash"]
+        if desk.rest(mid, cand, risk.approved_qty, cash - desk.reserved()):
+            counts["maker_resting"] = counts.get("maker_resting", 0) + 1
 
     def _entry_blocked(self, opportunity) -> str | None:
         """Cheap reasons not to trade, checked before the live re-check."""

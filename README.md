@@ -69,6 +69,14 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    what capped each trade: the $ cap per trade, order book depth, cash, or the total /
    per-site exposure limits, and how many trades filled in full. `fills.csv` has one row
    per trade.
+   The **Waiting orders** section (same tab) is a paper test of maker orders
+   (`maker.enabled`, on by default): a Polymarket bid rests one tick under the best ask
+   and pays no fee. It counts as filled only when a later book shows sellers at or below
+   the bid (that cannot happen on a real book while the bid rests), sized by those
+   sellers minus the liquidity haircut. The Kalshi side is then bought at the live price
+   with the normal cap and recovery. Fills between two book reads are missed and
+   rebates are ignored, so the test undercounts. Waiting-order trades are labelled
+   `MAKER` and their profit is shown apart from instant trades.
    `summary.json`, CSV files and `review_queue.yaml` are next to it. A short summary is
    also shown on the run page.
 

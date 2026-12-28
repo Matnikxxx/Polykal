@@ -8,6 +8,7 @@ Fills between two snapshots are missed, and rebates are ignored.
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +34,7 @@ class RestingOrder:
     qty: int
     capital: Decimal
     posted_at: datetime
+    opportunity: Opportunity  # as priced when placed; the Kalshi leg is re-read on fill
 
 
 def poly_leg(direction: str, polarity: str) -> tuple[str, Side]:
@@ -109,10 +111,13 @@ class MakerDesk:
                 best = opp
         return best
 
-    def fill_opportunity(self, decision, kalshi_m, poly_m, books, order: RestingOrder, qty: int):
-        """The filled order priced as a trade (the Kalshi leg at its live book)."""
-        return self._price(
-            decision, kalshi_m, poly_m, books, order.direction, order.price, qty, False
+    def fill_opportunity(self, order: RestingOrder, qty: int) -> Opportunity:
+        """The filled order as a trade of qty contracts. Its Kalshi leg is bought
+        at the live book by the executor, whatever the price did meanwhile."""
+        now = self.clock.now()
+        oid = hashlib.sha256(f"{order.match_id}|maker|{now.isoformat()}".encode()).hexdigest()[:24]
+        return order.opportunity.model_copy(
+            update={"opportunity_id": oid, "qty": qty, "created_at": now}
         )
 
     def rest(self, match_id: str, opp: Opportunity, approved_qty: int, cash_left: Decimal) -> bool:
@@ -129,7 +134,8 @@ class MakerDesk:
         if old and (old.price, old.qty, old.direction) == (quote.vwap, approved_qty, opp.direction):
             return True  # unchanged: keep its time priority
         self.orders[match_id] = RestingOrder(
-            match_id, opp.direction, side, quote.vwap, approved_qty, capital, self.clock.now()
+            match_id, opp.direction, side, quote.vwap, approved_qty, capital,
+            self.clock.now(), opp,
         )
         self.counts["repriced" if old else "posted"] += 1
         return True

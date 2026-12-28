@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+from contextlib import suppress
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -165,6 +166,7 @@ def collect(cx: sqlite3.Connection) -> dict[str, Any]:
         SELECT created_at, level, component, message
         FROM system_events ORDER BY id DESC LIMIT 300""")
     data["fills"], data["fill_summary"] = _fill_report(cx)
+    data["maker"], data["maker_summary"] = _maker_report(cx)
     data["equity"] = _rows(cx, """
         SELECT created_at, cash, invested, market_value, equity, realized_pnl,
                unrealized_pnl, drawdown
@@ -181,6 +183,40 @@ _LIMIT_NAMES = {
     "platform_polymarket": "per-site limit",
     "max_position_contracts": "contract limit",
 }
+
+
+def _maker_report(cx: sqlite3.Connection) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Waiting (maker) orders vs instant (taker) trades, all time."""
+    orders: dict[str, int] = {}
+    last_by_session: dict[str, dict] = {}
+    for session_id, raw in cx.execute(
+        "SELECT session_id, discovery_json FROM scans WHERE discovery_json LIKE '%\"maker\"%' ORDER BY id"
+    ):
+        with suppress(Exception):
+            last_by_session[session_id] = json.loads(raw)["maker"]
+    for stats in last_by_session.values():  # counts are running totals per session
+        for key in ("posted", "repriced", "cancelled", "filled"):
+            orders[key] = orders.get(key, 0) + int(stats.get(key, 0))
+    rows = []
+    summary: dict[str, Any] = {"orders": orders}
+    for kind, where in (("Waiting orders (maker)", "o.label LIKE 'MAKER %'"),
+                        ("Instant buys (taker)", "o.label NOT LIKE 'MAKER %'")):
+        r = cx.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM(t.hedged_qty), 0),
+                   COALESCE(SUM(CAST(t.cash_out AS REAL)), 0), COALESCE(SUM(CAST(t.fees AS REAL)), 0),
+                   COALESCE(SUM(CASE WHEN p.closed_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN p.closed_at IS NOT NULL THEN CAST(p.realized_pnl AS REAL) END), 0)
+            FROM trades t JOIN opportunities o USING (opportunity_id)
+            LEFT JOIN positions p ON p.position_id = t.position_id
+            WHERE {where}""").fetchone()
+        rows.append({"kind": kind, "trades": r[0], "hedged contracts": r[1],
+                     "cost": _money(r[2]), "fees": _money(r[3]),
+                     "settled": r[4], "settled profit/loss": _money(r[5])})
+        key = "maker" if kind.startswith("Waiting") else "taker"
+        summary[f"{key}_trades"] = r[0]
+        summary[f"{key}_settled_pnl"] = round(r[5], 2)
+    summary["filled_trades"] = summary["maker_trades"]
+    return rows, summary
 
 
 def _fill_report(cx: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -331,6 +367,7 @@ def build_report(
         "last_successful_scan": kv.get("last_successful_scan"),
         "metrics": _jsonable(m),
         "trade_size": data["fill_summary"],
+        "maker": data["maker_summary"],
         "paper_only": True,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
@@ -413,6 +450,11 @@ def build_report(
          f"<h2>Trade size</h2><p>What capped each trade's size, and whether it filled in full.</p>"
          f"{table(data['fill_summary'], 'No paper trades executed.')}"
          f"{table(data['fills'][:300], '')}"
+         f"<h2>Waiting orders</h2><p>Paper test: Polymarket bids resting 1 tick under the ask "
+         f"(no fee), counted filled only when a later book shows sellers at or below the bid; "
+         f"the Kalshi side is then bought live. Orders: "
+         f"{', '.join(f'{k} {v}' for k, v in data['maker_summary']['orders'].items()) or 'none yet'}.</p>"
+         f"{table(data['maker'], '')}"
          f"<h2>Trade history</h2>{table(data['trades'], 'No paper trades executed.')}"
          f"<h2>Orders</h2>{table(data['orders'], 'No paper orders.')}"),
         ("risk", "Risk",
@@ -520,6 +562,17 @@ def step_summary_markdown(summary: dict[str, Any]) -> str:
         lines += ["", "**Trade size** (what capped each trade, all time)", "",
                   "| Measure | Value |", "|---|---|"]
         lines += [f"| {r['measure']} | {r['value']} |" for r in summary["trade_size"]]
+    mk = summary.get("maker") or {}
+    if mk.get("orders") or mk.get("maker_trades"):
+        o = mk.get("orders", {})
+        lines += ["", "**Waiting orders** (paper maker test, all time)", "",
+                  "| Measure | Value |", "|---|---|",
+                  f"| Orders placed / moved / cancelled / filled | {o.get('posted', 0)} / "
+                  f"{o.get('repriced', 0)} / {o.get('cancelled', 0)} / {o.get('filled', 0)} |",
+                  f"| Waiting-order trades (settled P&L) | {mk.get('maker_trades', 0)} "
+                  f"({mk.get('maker_settled_pnl', 0)}) |",
+                  f"| Instant trades (settled P&L) | {mk.get('taker_trades', 0)} "
+                  f"({mk.get('taker_settled_pnl', 0)}) |"]
     lines.append("")
     lines.append("Download the `polykal-report-<run id>` artifact and open `index.html` for the dashboard.")
     return "\n".join(lines) + "\n"
