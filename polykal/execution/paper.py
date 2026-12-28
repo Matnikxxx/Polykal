@@ -322,6 +322,26 @@ class PaperExecutor:
             fee_rate=state.fee_rate,
         )
 
+    def maker_fill(self, state: LegState, qty: int, price: Decimal) -> OrderResult:
+        """A resting buy that the market traded through: filled at its own price.
+        Makers pay no Polymarket fee; gas is still charged."""
+        now = self.clock.now()
+        fee = (
+            self.settings.fees.polymarket.gas_cost_per_trade
+            if state.venue is Venue.POLYMARKET else D(0)
+        )
+        return OrderResult(
+            order_id=self._id("paper-order", f"{state.market_id}|{state.side.value}|maker"),
+            venue=state.venue, market_id=state.market_id, side=state.side,
+            intent_qty=qty, action="buy", purpose="entry", limit_price=price,
+            leg=state.leg, latency_ms=0, created_at=now, requested_vwap=price,
+            filled_qty=qty, status="filled", reason="Simulated maker fill",
+            avg_price=price, fees=fee,
+            fills=[FillRecord(venue=state.venue, market_id=state.market_id, side=state.side,
+                              price=price, qty=qty, fee=fee, at=now)],
+            slippage=D(0),
+        )
+
     async def execute(
         self,
         opportunity: Opportunity,
@@ -329,7 +349,10 @@ class PaperExecutor:
         books: dict[tuple[Venue, Side], OrderBook],
         book_provider: BookProvider | None = None,
         recovery=None,
+        maker_leg: str | None = None,
     ) -> TradeResult:
+        """maker_leg ("a" or "b"): that leg is a resting order that already
+        filled at its quoted price; it leads and the other leg is bought live."""
         if approved_qty <= 0:
             raise ValueError("approved_qty must be positive")
         key = opportunity.opportunity_id
@@ -339,7 +362,7 @@ class PaperExecutor:
         self._in_flight.add(opportunity.match_id)
         try:
             return await self._execute(
-                opportunity, approved_qty, books, book_provider, recovery
+                opportunity, approved_qty, books, book_provider, recovery, maker_leg
             )
         finally:
             self._in_flight.discard(opportunity.match_id)
@@ -368,6 +391,7 @@ class PaperExecutor:
         books: dict[tuple[Venue, Side], OrderBook],
         provider: BookProvider | None,
         recovery,
+        maker_leg: str | None = None,
     ) -> TradeResult:
         cfg = self.settings.execution
         state = PositionState(
@@ -380,14 +404,21 @@ class PaperExecutor:
         # fewest times. If it misses, nothing is held; the deep leg then almost
         # always fills, so one-sided positions are rarer.
         lead, follow = state.a, state.b
-        if cfg.thinner_leg_first:
+        if maker_leg is not None:
+            if maker_leg == "b":
+                lead, follow = state.b, state.a
+        elif cfg.thinner_leg_first:
             cover = lambda q: D(q.available_qty) / D(max(1, approved_qty))  # noqa: E731
             if cover(opportunity.leg_b) < cover(opportunity.leg_a):
                 lead, follow = state.b, state.a
 
-        first_latency = await self.latency()
         first_book = books.get((lead.venue, lead.side))
-        first = self.buy_leg(lead, first_book, approved_qty, "entry", first_latency)
+        if maker_leg is not None:
+            quote = opportunity.leg_a if maker_leg == "a" else opportunity.leg_b
+            first = self.maker_fill(lead, approved_qty, quote.vwap)
+        else:
+            first_latency = await self.latency()
+            first = self.buy_leg(lead, first_book, approved_qty, "entry", first_latency)
         lead.apply(first)
         orders.append(first)
 

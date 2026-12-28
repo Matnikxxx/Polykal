@@ -391,3 +391,78 @@ async def test_missing_book_of_a_closed_market_does_not_block_trading(tmp_path, 
     assert await scanner.fetch_book(Venue.POLYMARKET, "P", Side.YES, "tok") is None
     opp, _ = make_opportunity(scanner.settings, clock)
     assert scanner._entry_blocked(opp) is None
+
+
+async def test_maker_order_rests_then_fills_and_hedges(tmp_path, clock):
+    connectors = _connectors(kalshi_no=book(Venue.KALSHI, "K", Side.NO, [("0.47", 100)],
+                                            bids=[("0.45", 500)]))
+    first = book(Venue.POLYMARKET, "P", Side.YES, [("0.50", 100)], bids=[("0.30", 500)])
+    traded = book(Venue.POLYMARKET, "P", Side.YES, [("0.49", 50), ("0.50", 100)],
+                  bids=[("0.30", 500)], fetched_at=clock.now() + timedelta(seconds=10))
+    for c in connectors:
+        c.books[("P", Side.YES)] = [first, traded]
+    scanner = _scanner(tmp_path, clock, connectors, maker={"enabled": True})
+
+    one = await scanner.scan_once()  # no taker arb: a bid rests at 0.49
+    assert one["executed"] == 0 and one.get("maker_resting") == 1
+    (order,) = scanner.maker.orders.values()
+    assert order.price == Decimal("0.49") and order.poly_side is Side.YES
+
+    clock.advance(10)
+    two = await scanner.scan_once()  # an ask at 0.49: our bid traded
+    assert two["executed"] == 1 and two.get("maker_filled") == 1
+    trade = _q(scanner, "SELECT t.status, o.label FROM trades t JOIN opportunities o USING(opportunity_id)")
+    assert len(trade) == 1 and trade[0]["label"].startswith("MAKER ")
+    assert trade[0]["status"] == "hedged"
+    assert scanner.maker.orders == {}
+
+    report = build_report(tmp_path / "test.db", tmp_path / "rep")
+    assert "Waiting orders" in (tmp_path / "rep" / "index.html").read_text()
+    assert "Waiting orders" in step_summary_markdown(report)
+    assert report["maker"]["filled_trades"] == 1 and report["maker"]["orders"]["filled"] == 1
+
+
+def _maker_scanner(tmp_path, clock):
+    connectors = _connectors(kalshi_no=book(Venue.KALSHI, "K", Side.NO, [("0.47", 100)],
+                                            bids=[("0.45", 500)]))
+    first = book(Venue.POLYMARKET, "P", Side.YES, [("0.50", 100)], bids=[("0.30", 500)])
+    traded = book(Venue.POLYMARKET, "P", Side.YES, [("0.49", 50), ("0.50", 100)],
+                  bids=[("0.30", 500)], fetched_at=clock.now() + timedelta(seconds=10))
+    for c in connectors:
+        c.books[("P", Side.YES)] = [first, traded]
+    return _scanner(tmp_path, clock, connectors, maker={"enabled": True})
+
+
+async def test_maker_fill_is_capped_by_cash_at_fill_time(tmp_path, clock):
+    scanner = _maker_scanner(tmp_path, clock)
+    await scanner.scan_once()
+    (order,) = scanner.maker.orders.values()
+    # Other resting bids now hold all but ~5 contracts' worth of the 90% exposure limit.
+    held = Decimal("900") - Decimal("5.5") * order.opportunity.cost_per_contract
+    own = scanner.maker.reserved
+    scanner.maker.reserved = lambda: own() + held
+    clock.advance(10)
+    await scanner.scan_once()
+    (trade,) = _q(scanner, "SELECT hedged_qty FROM trades")
+    assert 1 <= trade["hedged_qty"] <= 5 < order.qty
+
+
+async def test_taker_risk_sees_cash_reserved_by_resting_bids(tmp_path, clock):
+    scanner = _maker_scanner(tmp_path, clock)
+    await scanner.scan_once()
+    from tests.conftest import make_opportunity
+    opp, _ = make_opportunity(scanner.settings, clock)
+    opp = opp.model_copy(update={"match_id": "other"})
+    free = scanner.risk.evaluate(opp).approved_qty
+    scanner.repository.set_kv("cash_balance", str(scanner.maker.reserved() + Decimal("2")))
+    assert scanner.risk.evaluate(opp, reserved=scanner.maker.reserved()).approved_qty <= 2 < free
+
+
+async def test_bid_on_a_pair_that_left_the_scan_is_cancelled(tmp_path, clock):
+    scanner = _maker_scanner(tmp_path, clock)
+    await scanner.scan_once()
+    assert len(scanner.maker.orders) == 1
+    scanner._open_pairs = lambda pairs: []  # market closed / dropped from the universe
+    clock.advance(10)
+    await scanner.scan_once()
+    assert scanner.maker.orders == {} and scanner.maker.counts["cancelled"] == 1

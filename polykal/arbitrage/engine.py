@@ -83,6 +83,8 @@ def direction_legs(
 
 
 class ArbitrageEngine:
+    buffered_legs = 2  # legs that can slip; a resting maker leg cannot
+
     def __init__(
         self,
         settings: Settings,
@@ -143,7 +145,7 @@ class ArbitrageEngine:
         gross = first.gross_cost + second.gross_cost
         fees = first_fee.amount + second_fee.amount
         allowance = (
-            D(self.settings.arbitrage.slippage_buffer_ticks) * TICK * D(qty) * D(2)
+            D(self.settings.arbitrage.slippage_buffer_ticks) * TICK * D(qty) * D(self.buffered_legs)
         )
         payout = self.settings.arbitrage.settlement_payout * D(qty)
         capital = gross + fees + allowance

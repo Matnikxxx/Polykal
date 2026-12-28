@@ -106,6 +106,10 @@ execution:
   max_unwind_attempts: 2             # recovery attempts per check
   rng_seed: null
 
+maker:
+  enabled: true                      # paper test: rest Polymarket bids 1 tick under the ask (no fee), hedge on Kalshi on fill
+  max_orders: 50                     # resting orders at once (their total cost also stays within cash)
+
 recovery:
   policy: auto                       # auto | complete | reduce | wait
   max_completion_loss_per_contract: "0.02"

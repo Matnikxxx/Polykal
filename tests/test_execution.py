@@ -165,3 +165,42 @@ async def test_thinner_leg_is_bought_first(tmp_path, clock):
     trade = await executor.execute(opp, 10, books, recovery=recovery)
     assert [o.leg for o in trade.legs] == ["b", "a"]
     assert trade.status == "hedged" and trade.leg_a_qty == trade.leg_b_qty == 10
+
+
+async def test_maker_leg_fills_at_its_price_without_fee(tmp_path, clock):
+    settings, executor, recovery = _setup(
+        tmp_path, clock, execution={"leg_failure_prob": "1"},  # maker leg skips the roll
+        fees={"polymarket": {"gas_cost_per_trade": "0.01", "per_category_taker_rate": {"Crypto": "0.05"}}},
+    )
+    opp, books = make_opportunity(settings, clock)
+    # Even with every taker order rejected, the maker leg (a) is already filled.
+    trade = await executor.execute(opp, 10, books, recovery=recovery, maker_leg="a")
+    maker = trade.legs[0]
+    assert maker.leg == "a" and maker.status == "filled" and maker.filled_qty == 10
+    assert maker.avg_price == Decimal("0.40") and maker.fees == Decimal("0.01")
+    assert maker.reason == "Simulated maker fill"
+
+
+async def test_maker_fill_with_moved_hedge_runs_recovery(tmp_path, clock):
+    settings, executor, recovery = _setup(tmp_path, clock)
+    opp, books = make_opportunity(settings, clock)
+    jumped = _provider([_kalshi_no([("0.70", 100)])])  # Kalshi moved against us
+    trade = await executor.execute(
+        opp, 10, books, book_provider=jumped, recovery=recovery, maker_leg="a"
+    )
+    # Completing at 0.70 loses less than selling 0.40 YES into the 0.30 bid:
+    # hedged, but the pair costs more than it pays (loss booked).
+    assert trade.legs[1].avg_price == Decimal("0.70") and trade.status == "hedged"
+    assert trade.cash_out > Decimal("10")  # 10 pairs pay 10.00
+
+    # Narrow spread: unwinding is cheaper, the hedge is not sent above the cap.
+    opp, books = make_opportunity(settings, clock)
+    opp = opp.model_copy(update={"opportunity_id": "narrow"})
+    books[(Venue.POLYMARKET, Side.YES)] = book(
+        Venue.POLYMARKET, "P", Side.YES, [("0.40", 100)], bids=[("0.39", 500)]
+    )
+    trade = await executor.execute(
+        opp, 10, books, book_provider=jumped, recovery=recovery, maker_leg="a"
+    )
+    assert trade.legs[1].filled_qty == 0 and trade.recovery
+    assert trade.status != "hedged" and trade.realized_pnl < 0
