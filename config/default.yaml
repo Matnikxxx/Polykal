@@ -107,7 +107,7 @@ execution:
   rng_seed: null
 
 maker:
-  enabled: true                      # paper test: rest Polymarket bids 1 tick under the ask (no fee), hedge on Kalshi on fill
+  enabled: false                     # off: 11 fills lost ~$5.88 (Dec 29-30). Paper test: rest Polymarket bids 1 tick under the ask (no fee), hedge on Kalshi on fill
   max_orders: 50                     # resting orders at once (their total cost also stays within cash)
 
 recovery:
