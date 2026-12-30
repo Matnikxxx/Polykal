@@ -70,7 +70,7 @@ withdrawals. The HTTP client refuses every non-read request (`polykal/core/guard
    per-site exposure limits, and how many trades filled in full. `fills.csv` has one row
    per trade.
    The **Waiting orders** section (same tab) is a paper test of maker orders
-   (`maker.enabled`, on by default): a Polymarket bid rests one tick under the best ask
+   (`maker.enabled`, off by default: in its first 4 sessions 9 of 11 fills lost money, about -$5.88, because Kalshi moved against us when our bid filled): a Polymarket bid rests one tick under the best ask
    and pays no fee. It counts as filled only when a later book shows sellers at or below
    the bid (that cannot happen on a real book while the bid rests), sized by those
    sellers minus the liquidity haircut. The Kalshi side is then bought at the live price
