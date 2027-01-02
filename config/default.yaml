@@ -35,6 +35,7 @@ risk:
   max_unhedged_exposure_pct: "0.02"  # cost of unhedged contracts / capital; new trades stop above it
   max_daily_loss_pct: "0.05"         # equity drop since the first snapshot of the UTC day
   max_drawdown_pct: "0.15"           # equity drop from the high-water mark
+  high_water_reset: "2027-01-02"     # new value = restart the peak from current equity once (old $1,199.54 peak came from mis-marked props)
   min_contracts_per_trade: 1
   min_net_profit: "0.01"             # dollars of expected net profit at the approved size
   max_slippage_pct: "0.02"           # depth slippage / required capital

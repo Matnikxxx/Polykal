@@ -258,6 +258,8 @@ All settings live in `config/default.yaml`, each with a comment. Key risk settin
 `max_unhedged_exposure_pct`, `min_net_profit`, `max_slippage_pct`, `max_spread`,
 `max_book_age_seconds`, `max_daily_loss_pct`, `max_drawdown_pct`,
 `recovery_timeout_seconds`. Starting capital ($1,000) applies only to a new account.
+To restart the drawdown peak from today's equity, set `risk.high_water_reset` to a new
+value (a date works); the next session applies it once and remembers it.
 
 ## Limitations
 

@@ -38,6 +38,17 @@ def validate_session_inputs(minutes: float, interval: float) -> None:
         )
 
 
+def apply_high_water_reset(settings: Settings, repo, equity) -> bool:
+    """Restart the drawdown peak from `equity`, once per risk.high_water_reset value."""
+    reset = settings.risk.high_water_reset
+    if not reset or repo.get_kv("high_water_reset") == reset:
+        return False
+    repo.set_kv("high_water_mark", str(equity))
+    repo.set_kv("high_water_reset", reset)
+    log.warning("Drawdown peak reset to %s (high_water_reset=%s)", equity, reset)
+    return True
+
+
 async def run_session(
     settings: Settings,
     minutes: float,
@@ -55,6 +66,7 @@ async def run_session(
     repo = scanner.repository
 
     start_equity = scanner.portfolio.valuation()["equity"]
+    apply_high_water_reset(settings, repo, start_equity)
     stale = repo.start_session(
         session_id, run_id, minutes, interval, start_equity,
         {
