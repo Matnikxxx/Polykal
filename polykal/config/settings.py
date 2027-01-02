@@ -52,6 +52,9 @@ class RiskCfg(_M):
     max_unhedged_exposure_pct: Decimal = Decimal("0.02")
     max_daily_loss_pct: Decimal = Decimal("0.05")
     max_drawdown_pct: Decimal = Decimal("0.15")
+    # Change to any new value to restart the drawdown peak from the current equity
+    # once (the next session applies it and remembers the value).
+    high_water_reset: str = ""
     min_contracts_per_trade: int = 1
     duplicate_cooldown_seconds: int = 900
     # Circuit breaker: this many one-sided entries (a leg filled, the other not)

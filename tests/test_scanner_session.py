@@ -466,3 +466,15 @@ async def test_bid_on_a_pair_that_left_the_scan_is_cancelled(tmp_path, clock):
     clock.advance(10)
     await scanner.scan_once()
     assert scanner.maker.orders == {} and scanner.maker.counts["cancelled"] == 1
+
+
+def test_high_water_reset_applies_once(tmp_path, clock):
+    from polykal.session import apply_high_water_reset
+    scanner = _scanner(tmp_path, clock, _connectors(), risk={"high_water_reset": "2027-01-02"})
+    repo = scanner.repository
+    repo.set_kv("high_water_mark", "1199.54")  # a peak that was never real
+    assert apply_high_water_reset(scanner.settings, repo, Decimal("946.79"))
+    assert repo.get_kv("high_water_mark") == "946.79"
+    repo.set_kv("high_water_mark", "990")  # a real new peak later on
+    assert not apply_high_water_reset(scanner.settings, repo, Decimal("946.79"))
+    assert repo.get_kv("high_water_mark") == "990"
